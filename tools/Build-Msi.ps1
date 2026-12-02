@@ -1,9 +1,8 @@
-﻿# Build a local AirStereo2 MSI for the isolated Fluent shell.
-# This packages test-build without changing it.
+﻿# Build a local AirStereo2 MSI installer from the staged release directory.
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string]$PayloadDirectory = 'dist\release',
+    [string]$PayloadDirectory = 'dist\release-1.1.2-pure',
     [string]$OutputDirectory = 'dist',
     [string]$Version = '1.1.2',
     [string]$OutputFileName = '',
@@ -26,8 +25,7 @@ function Resolve-AppPath([string]$path) {
 }
 if ([string]::IsNullOrWhiteSpace($PackagesRoot)) {
     $candidates = @(
-        (Join-Path (Split-Path -Parent $appRoot) 'packages'),
-        (Join-Path $appRoot 'packages')
+        (Join-Path (Split-Path -Parent $appRoot) 'packages')
     )
     $PackagesRoot = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
 }
@@ -44,7 +42,8 @@ $ui = Resolve-PackagesPath $UiExtension
 $util = Resolve-PackagesPath $UtilExtension
 $loc = Resolve-AppPath $Localization
 $license = Resolve-AppPath $LicenseRtf
-if (-not (Test-Path -LiteralPath (Join-Path $payload 'AirStereo2.exe') -PathType Leaf)) { throw "Missing built payload: $payload\AirStereo2.exe" }
+$engine = Join-Path $payload 'AirStereo2.Engine.exe'
+if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) { throw "Missing built engine: $engine" }
 if (-not (Test-Path -LiteralPath $wix -PathType Leaf)) { throw "WiX not found: $wix" }
 if (-not (Test-Path -LiteralPath $ui -PathType Leaf)) { throw "WiX UI extension not found: $ui" }
 if (-not (Test-Path -LiteralPath $util -PathType Leaf)) { throw "WiX Util extension not found: $util" }
@@ -55,29 +54,27 @@ if ([string]::IsNullOrWhiteSpace($OutputFileName)) { $OutputFileName = "AirStere
 $msi = Join-Path $output $OutputFileName
 if (Test-Path -LiteralPath $msi) { throw "Refusing to overwrite existing MSI: $msi" }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
-$work = Join-Path $output 'msi-build'
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+$work = Join-Path $output ('msi-build-' + [Guid]::NewGuid().ToString('N'))
 $stagedPayload = Join-Path $work 'payload'
-if (Test-Path -LiteralPath $stagedPayload) { Remove-Item -LiteralPath $stagedPayload -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stagedPayload | Out-Null
-Get-ChildItem -LiteralPath $payload -Force | Where-Object Name -ne 'Data' | Copy-Item -Destination $stagedPayload -Recurse -Force
-Remove-Item -LiteralPath (Join-Path $stagedPayload 'engine\Data') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $stagedPayload 'engine\Assets\Testing') -Recurse -Force -ErrorAction SilentlyContinue
-if (-not $SkipShellRepublish) {
+if ($SkipShellRepublish) {
+    Get-ChildItem -LiteralPath $payload -Force | Where-Object Name -ne 'Data' |
+        Copy-Item -Destination $stagedPayload -Recurse -Force
+} else {
     $shellProject = Join-Path $appRoot 'source\Shell\AirStereo2.csproj'
-    $shellOutput = Join-Path $work 'AirStereo2-shell'
     $dotnet = Resolve-PackagesPath 'AirStereo-dev\tools\dotnet\dotnet.exe'
     if (-not (Test-Path -LiteralPath $dotnet -PathType Leaf)) { throw "Bundled .NET SDK host not found: $dotnet" }
-    & $dotnet publish $shellProject --no-restore -c Release -o $shellOutput
+    $feed = Resolve-PackagesPath 'AirStereo-dev\packages\nuget-feed'
+    $packageCache = Resolve-PackagesPath 'AirStereo-dev\n'
+    & $dotnet restore $shellProject --source $feed --packages $packageCache
+    if ($LASTEXITCODE -ne 0) { throw "AirStereo2 shell restore failed: $LASTEXITCODE" }
+    & $dotnet publish $shellProject --no-restore -c Release -o $stagedPayload
     if ($LASTEXITCODE -ne 0) { throw "AirStereo2 shell publish failed: $LASTEXITCODE" }
-    $shellPri = Join-Path $appRoot 'source\Shell\bin\Release\net8.0-windows10.0.19041.0\win-x64\AirStereo2.pri'
-    if (-not (Test-Path -LiteralPath $shellPri -PathType Leaf)) { throw "Generated AirStereo2 PRI not found: $shellPri" }
-    Get-ChildItem -LiteralPath $shellOutput -File | Where-Object Extension -ne '.pdb' | Copy-Item -Destination $stagedPayload -Force
-    Copy-Item -LiteralPath $shellPri -Destination $stagedPayload -Force
+    Copy-Item -LiteralPath $engine -Destination $stagedPayload
 }
 $rootLicense = Join-Path $appRoot 'LICENSE'
 if (Test-Path -LiteralPath $rootLicense -PathType Leaf) { Copy-Item -LiteralPath $rootLicense -Destination $stagedPayload -Force }
-foreach ($name in 'AirStereo2.exe','AirStereo2.dll','AirStereo2.Core.dll','AirStereo2.Engine.exe','AirStereo2.deps.json','AirStereo2.runtimeconfig.json','AirStereo2.pri') {
+foreach ($name in 'AirStereo2.exe','AirStereo2.dll','AirStereo2.Core.dll','AirStereo2.Engine.exe','AirStereo2.deps.json','AirStereo2.runtimeconfig.json','AirStereo2.pri','SupportTeaQr.png','LICENSE') {
     if (-not (Test-Path -LiteralPath (Join-Path $stagedPayload $name) -PathType Leaf)) { throw "Missing staged payload file: $name" }
 }
 $payload = $stagedPayload
@@ -164,12 +161,16 @@ $executeSequence = Element $package 'InstallExecuteSequence' @{}
 $programFiles = Element $package 'StandardDirectory' @{ Id = 'ProgramFiles64Folder' }
 $installDir = Element $programFiles 'Directory' @{ Id = 'INSTALLFOLDER'; Name = 'AirStereo2' }
 $directories = @{ '' = $installDir }
-$files = @(Get-ChildItem -LiteralPath $payload -File -Recurse | Where-Object Extension -ne '.pdb' | Sort-Object FullName)
+$files = Get-ChildItem -LiteralPath $payload -File -Recurse | Sort-Object FullName
 $index = 0
 $exeFileId = ''
 foreach ($file in $files) {
+    if ($file.Extension -eq '.pdb') { continue }
     $relative = [IO.Path]::GetRelativePath($payload, $file.FullName)
     $segments = $relative -split '\\'
+    # The harvesting rule also applies to prebuilt payloads from older publishes.
+    if ($segments.Length -gt 1 -and $segments[0] -match '^[a-z]{2,3}(?:-[a-z0-9]{2,8})+$' -and
+        $segments[0] -notin @('en-US', 'zh-CN')) { continue }
     $parent = $installDir
     $subpath = ''
     for ($j = 0; $j -lt $segments.Length - 1; $j++) {
@@ -202,20 +203,11 @@ $metadata = Element $installDir 'Component' @{ Id = 'InstallMetadata'; Guid = (S
 [void](Element $metadata 'RegistryValue' @{ Root = 'HKLM'; Key = 'Software\Flourishze\AirStereo2'; Name = 'InstallFolder'; Type = 'string'; Value = '[INSTALLFOLDER]'; KeyPath = 'yes' })
 [void](Element $metadata 'RegistryValue' @{ Root = 'HKLM'; Key = 'Software\Flourishze\AirStereo2'; Name = 'Version'; Type = 'string'; Value = $Version })
 
-# Create writable Data folders under Program Files so standard users can save settings/logs.
+# Create writable Data folder under Program Files so standard users can save settings/logs.
 $appDataDir = Element $installDir 'Directory' @{ Id = 'Dir_AppData'; Name = 'Data' }
 $appDataComp = Element $appDataDir 'Component' @{ Id = 'AppDataFolderComponent'; Guid = (StableGuid 'DataFolder'); Bitness = 'always64' }
 $appDataCreate = Element $appDataComp 'CreateFolder' @{}
 [void](ExtensionElement $appDataCreate 'util' 'PermissionEx' @{ User = 'Users'; GenericAll = 'yes' })
-
-$hasLegacyEngineDir = $directories.ContainsKey('engine')
-if ($hasLegacyEngineDir) {
-    $engineDir = $directories['engine']
-    $engineDataDir = Element $engineDir 'Directory' @{ Id = 'Dir_EngineData'; Name = 'Data' }
-    $engineDataComp = Element $engineDataDir 'Component' @{ Id = 'EngineDataFolderComponent'; Guid = (StableGuid 'EngineDataFolder'); Bitness = 'always64' }
-    $engineDataCreate = Element $engineDataComp 'CreateFolder' @{}
-    [void](ExtensionElement $engineDataCreate 'util' 'PermissionEx' @{ User = 'Users'; GenericAll = 'yes' })
-}
 
 $shortcutDesc = 'AirStereo2 · 立体声 AirPlay 音频发送器'
 $shortcuts = Element $installDir 'Component' @{ Id = 'ApplicationShortcut'; Guid = (StableGuid 'ApplicationShortcut'); Bitness = 'always64' }
@@ -228,9 +220,6 @@ $desktopShortcuts = Element $installDir 'Component' @{ Id = 'DesktopShortcutComp
 $feature = Element $package 'Feature' @{ Id = 'MainFeature'; Title = 'AirStereo2'; Level = '1' }
 [void](Element $feature 'ComponentRef' @{ Id = 'InstallMetadata' })
 [void](Element $feature 'ComponentRef' @{ Id = 'AppDataFolderComponent' })
-if ($hasLegacyEngineDir) {
-    [void](Element $feature 'ComponentRef' @{ Id = 'EngineDataFolderComponent' })
-}
 [void](Element $feature 'ComponentRef' @{ Id = 'ApplicationShortcut' })
 [void](Element $feature 'ComponentRef' @{ Id = 'DesktopShortcutComponent' })
 for ($i = 1; $i -le $index; $i++) { [void](Element $feature 'ComponentRef' @{ Id = "Component_$i" }) }
@@ -290,4 +279,3 @@ $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant
 ($hash + '  ' + [IO.Path]::GetFileName($msi)) | Set-Content -LiteralPath ($msi + '.sha256') -Encoding ASCII
 Write-Output "Built MSI: $msi"
 Write-Output "SHA-256: $hash"
-

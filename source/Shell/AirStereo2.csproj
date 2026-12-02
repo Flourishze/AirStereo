@@ -1,11 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType><TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
-    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <WindowsSdkPackageVersion>10.0.19041.57</WindowsSdkPackageVersion><TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier><PlatformTarget>x64</PlatformTarget>
     <UseWinUI>true</UseWinUI><WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained><WindowsAppSDKBootstrapInitialize>false</WindowsAppSDKBootstrapInitialize>
     <SelfContained>true</SelfContained><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
+    <SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>
     <AssemblyName>AirStereo2</AssemblyName><RootNamespace>AirStereo2</RootNamespace>
     <Product>AirStereo2</Product><AssemblyTitle>AirStereo2</AssemblyTitle><Company>Flourishze</Company>
     <Copyright>Copyright (c) 2026 Flourishze</Copyright>
@@ -19,15 +20,43 @@
     <Version>1.1.2</Version><AssemblyVersion>1.1.2.0</AssemblyVersion><FileVersion>1.1.2.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
+    <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.WindowsDesktop.App;Microsoft.WindowsDesktop.App.WPF;Microsoft.WindowsDesktop.App.WindowsForms;Microsoft.AspNetCore.App" TargetingPackVersion="8.0.28" DefaultRuntimeFrameworkVersion="8.0.28" LatestRuntimeFrameworkVersion="8.0.28" />
+    <KnownAppHostPack Update="Microsoft.NETCore.App" AppHostPackVersion="8.0.28" />
     <ApplicationDefinition Include="App.xaml" />
     <Page Include="ShellView.xaml"><Generator>MSBuild:Compile</Generator><XamlRuntime>$(DefaultXamlRuntime)</XamlRuntime></Page>
     <Page Include="SettingsView.xaml"><Generator>MSBuild:Compile</Generator><XamlRuntime>$(DefaultXamlRuntime)</XamlRuntime></Page>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25122902" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" PrivateAssets="all" />
     <ProjectReference Include="..\Core\AirStereo2.Core.csproj" />
     <Content Include="AirStereo2.ico;TrayDark.ico;TrayLight.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Remove="SupportTeaQr.png" />
     <None Remove="SupportTeaQr.png" />
     <None Include="SupportTeaQr.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-</Project>
 
+  <!-- Publish the generated PRI with its matching binaries and filter native MUI files before copying. -->
+  <Target Name="PrepareWinUiPublishFiles" AfterTargets="ComputeResolvedFilesToPublishList">
+    <PropertyGroup>
+      <_AirStereoPriPath Condition="'$(ProjectPriFullPath)' != ''">$(ProjectPriFullPath)</_AirStereoPriPath>
+      <_AirStereoPriPath Condition="'$(_AirStereoPriPath)' == ''">$(TargetDir)$(TargetName).pri</_AirStereoPriPath>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_AirStereoPriPath)')" Text="Generated AirStereo2 PRI not found: $(_AirStereoPriPath)" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_AirStereoPriPath)" RelativePath="$(TargetName).pri" CopyToPublishDirectory="PreserveNewest" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+        Condition="'%(ResolvedFileToPublish.Extension)' == '.mui' and
+                   !$([System.Text.RegularExpressions.Regex]::IsMatch('%(ResolvedFileToPublish.RelativePath)', '^(?i:en-US|zh-CN)[\\/]'))" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Remove debugger-only .NET runtime pack assets before the SDK writes the dependency manifest. -->
+  <Target Name="ExcludeRuntimeDebuggerFiles" AfterTargets="ResolveRuntimePackAssets">
+    <ItemGroup>
+      <_RuntimeDebuggerFiles Include="@(RuntimePackAsset)"
+        Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(RuntimePackAsset.Filename)', '^(Microsoft\.DiaSymReader\.Native\.amd64|mscordaccore(_.*)?|mscordbi)$'))" />
+      <RuntimePackAsset Remove="@(_RuntimeDebuggerFiles)" />
+      <ReferenceCopyLocalPaths Remove="@(_RuntimeDebuggerFiles)" />
+    </ItemGroup>
+  </Target>
+</Project>
