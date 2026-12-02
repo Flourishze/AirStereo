@@ -31,7 +31,7 @@ public sealed class LatencyKnowledgeSyncService
 		{
 			Timeout = TimeSpan.FromSeconds(5.0)
 		};
-		_cacheFilePath = cacheFilePath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data", "device_profiles.json");
+		_cacheFilePath = cacheFilePath ?? Path.Combine(AppDataLocation.AppDataDirectory, "device_profiles.json");
 		LoadFromLocalCacheOrSeed();
 	}
 

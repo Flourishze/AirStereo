@@ -4,10 +4,13 @@ use airplay_core::{AirPlayError, AudioCodec, AudioFormat, DeviceDescriptor, Resu
 use airplay_crypto::chacha::HapStreamCipher;
 use airplay_crypto::hkdf_sha512_32;
 use airplay_pairing::pair_setup::PairSetupClient;
+use airplay_pairing::pair_verify::PairVerifyClient;
+use airplay_pairing::store::{PairingRecord, PairingStore};
 use airplay_pairing::HapSessionKeys;
 use airplay_rtsp::{RtspConnection, RtspRequest, RtspSession};
 use plist::{Dictionary, Value};
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Lightweight plaintext `GET /info` probe returning `(model, external_active)` without interrupting playback.
@@ -68,67 +71,281 @@ pub struct AirPlay2Connection {
     event_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
-impl AirPlay2Connection {
-    pub async fn connect_and_pair(device: DeviceDescriptor, ip: IpAddr, pin: Option<&str>) -> Result<Self> {
-        let port = device.airplay_port;
-        let ssrc: u32 = rand::random();
-        let mut session = RtspSession::connect(SocketAddr::new(ip, port), ssrc).await?;
+/// Result of initiating an AirPlay 2 RTSP/HAP handshake.
+pub enum ConnectOutcome {
+    Connected(AirPlay2Connection),
+    NeedPassword { rejected: bool },
+    NeedPin(PendingPinSession),
+}
 
-        // 1. GET /info
-        let info_resp = session.request(RtspRequest::new("GET", "/info")).await?;
-        tracing::info!("AirPlay2 GET /info {ip}:{port} -> {}", info_resp.status_code);
-        let live_pw_required = info_resp
-            .body_as_plist()
-            .ok()
-            .and_then(|v| {
-                let d = v.as_dictionary()?;
-                let sf = d.get("statusFlags").and_then(|x| x.as_unsigned_integer()).unwrap_or(0);
-                Some((sf & 0x80) != 0)
-            })
-            .unwrap_or(device.password_required);
+/// Holds a live RTSP TCP session that has already called `POST /pair-pin-start` on an Apple TV
+/// (or other PIN-protected AirPlay 2 receiver), keeping the on-screen 4-digit PIN valid while
+/// waiting for the user to enter it on Windows.
+pub struct PendingPinSession {
+    pub device: DeviceDescriptor,
+    pub ip: IpAddr,
+    pub device_key: String,
+    ssrc: u32,
+    session: RtspSession,
+}
 
-        // 2. POST /pair-pin-start (required before transient/PIN /pair-setup on HomePod)
-        let _ = session.post_pair_pin_start().await;
+impl PendingPinSession {
+    /// Complete interactive HAP Pair-Setup (M1..M6) on the live session, persist long-term
+    /// Ed25519 credentials into `pairings.json`, then run `POST /pair-verify` (M1..M4) to
+    /// establish encrypted RTSP control framing.
+    pub async fn complete_with_pin(
+        mut self,
+        pin: &str,
+        data_dir: Option<&Path>,
+    ) -> Result<AirPlay2Connection> {
+        let pin_trimmed = pin.trim();
+        let client_id_str = random_uuid_upper();
+        let client_id = client_id_str.as_bytes().to_vec();
+        let mut ps = PairSetupClient::new_with_pin(pin_trimmed, false, client_id.clone())?;
 
-        // 3. HAP Transient Pair-Setup (or PIN / Password Pair-Setup when credential supplied)
-        let mut ps = match pin {
-            Some(p) => PairSetupClient::new_with_pin(p, false, b"AirStereo2-Client".to_vec())?,
-            None => PairSetupClient::new_transient()?,
-        };
+        // M1 -> M2 (non-transient, X-Apple-HKP: 3)
         let m1 = ps.build_m1();
-        let m2_resp = session.post_tlv("/pair-setup", m1).await?;
+        let m2_resp = self.session.post_tlv_hkp("/pair-setup", 3, m1).await?;
+        tracing::info!(
+            "AirPlay2 PIN Pair-Setup M1/M2 {} -> HTTP {} ({} bytes)",
+            self.ip,
+            m2_resp.status_code,
+            m2_resp.body.len()
+        );
         if m2_resp.status_code == 401 || m2_resp.status_code == 403 || m2_resp.status_code == 470 {
-            if live_pw_required {
-                return Err(AirPlayError::AuthRequired("PASSWORD".into()));
-            }
-            return Err(AirPlayError::AuthRequired("PIN".into()));
+            return Err(AirPlayError::PinRejected(format!(
+                "Pair-Setup M1 rejected (HTTP {})",
+                m2_resp.status_code
+            )));
         }
         if m2_resp.status_code != 200 {
             return Err(AirPlayError::Rtsp {
                 status: m2_resp.status_code,
-                message: format!("Pair-Setup M1 failed: {}", m2_resp.reason),
+                message: format!("PIN Pair-Setup M1 failed: {}", m2_resp.reason),
             });
         }
+        if let Some(code) = PairSetupClient::tlv_error_code(&m2_resp.body) {
+            if code == 0x03 {
+                return Err(AirPlayError::AuthBackoff(
+                    "Receiver temporarily rate-limited PIN attempts (0x03). Wait a few seconds and retry.".into(),
+                ));
+            }
+            return Err(AirPlayError::PinRejected(format!(
+                "PIN Pair-Setup M2 error 0x{code:02X}"
+            )));
+        }
+
+        // M3 -> M4 (SRP proof using on-screen PIN)
         let m3 = ps.process_m2_build_m3(&m2_resp.body)?;
-        let m4_resp = session.post_tlv("/pair-setup", m3).await?;
+        let m4_resp = self.session.post_tlv_hkp("/pair-setup", 3, m3).await?;
+        tracing::info!(
+            "AirPlay2 PIN Pair-Setup M3/M4 {} -> HTTP {} ({} bytes)",
+            self.ip,
+            m4_resp.status_code,
+            m4_resp.body.len()
+        );
+        if m4_resp.status_code == 401 || m4_resp.status_code == 403 || m4_resp.status_code == 470 {
+            return Err(AirPlayError::PinRejected(format!(
+                "PIN Pair-Setup M3 rejected (HTTP {})",
+                m4_resp.status_code
+            )));
+        }
         if m4_resp.status_code != 200 {
             return Err(AirPlayError::Rtsp {
                 status: m4_resp.status_code,
-                message: format!("Pair-Setup M3 failed: {}", m4_resp.reason),
+                message: format!("PIN Pair-Setup M3 failed: {}", m4_resp.reason),
             });
         }
-
-        let keys = if pin.is_some() {
-            let m5 = ps.build_m5(&m4_resp.body)?;
-            let m6_resp = session.post_tlv("/pair-setup", m5).await?;
-            if m6_resp.status_code != 200 {
-                return Err(AirPlayError::AuthFailed("Pair-Setup M5 rejected".into()));
+        if let Some(code) = PairSetupClient::tlv_error_code(&m4_resp.body) {
+            if code == 0x03 {
+                return Err(AirPlayError::AuthBackoff(
+                    "Receiver temporarily rate-limited PIN attempts (0x03). Wait a few seconds and retry.".into(),
+                ));
             }
-            let (_ltpk, k) = ps.process_m6(&m6_resp.body)?;
-            k
-        } else {
-            ps.process_m4_transient(&m4_resp.body)?
+            return Err(AirPlayError::PinRejected(format!(
+                "Incorrect PIN or authentication rejected (M4 error 0x{code:02X})"
+            )));
+        }
+
+        // M5 -> M6 (Ed25519 long-term identity exchange)
+        let m5 = ps.build_m5(&m4_resp.body)?;
+        let m6_resp = self.session.post_tlv_hkp("/pair-setup", 3, m5).await?;
+        tracing::info!(
+            "AirPlay2 PIN Pair-Setup M5/M6 {} -> HTTP {} ({} bytes)",
+            self.ip,
+            m6_resp.status_code,
+            m6_resp.body.len()
+        );
+        if m6_resp.status_code != 200 {
+            return Err(AirPlayError::PinRejected(format!(
+                "PIN Pair-Setup M5 rejected (HTTP {})",
+                m6_resp.status_code
+            )));
+        }
+        if let Some(code) = PairSetupClient::tlv_error_code(&m6_resp.body) {
+            return Err(AirPlayError::PinRejected(format!(
+                "PIN Pair-Setup M6 error 0x{code:02X}"
+            )));
+        }
+        let (accessory_ltpk, _setup_keys) = ps.process_m6(&m6_resp.body)?;
+        let signing_seed = ps.client_signing_seed();
+
+        if let Some(dir) = data_dir {
+            let store = PairingStore::new(dir);
+            let record = PairingRecord::new(&client_id, signing_seed, &accessory_ltpk);
+            if let Err(e) = store.save(&self.device_key, record) {
+                tracing::warn!("Failed to persist pairing for {}: {e}", self.device_key);
+            } else {
+                tracing::info!(
+                    "Saved HAP pairing credential for {} ({}) to {}",
+                    self.ip,
+                    self.device_key,
+                    store.path().display()
+                );
+            }
+        }
+
+        // Run Pair-Verify (M1..M4) to establish HAP control encryption keys (required on tvOS / Apple TV).
+        // Some receivers close the socket right after M6; reconnect cleanly once if the first attempt hits I/O EOF.
+        let verify_keys = match run_pair_verify(&mut self.session, &client_id, signing_seed).await {
+            Ok(keys) => keys,
+            Err(AirPlayError::Io(_)) | Err(AirPlayError::Disconnected(_)) => {
+                tracing::info!(
+                    "Receiver {} closed socket after Pair-Setup M6; reconnecting for Pair-Verify",
+                    self.ip
+                );
+                let port = self.device.airplay_port;
+                self.session = RtspSession::connect(SocketAddr::new(self.ip, port), self.ssrc).await?;
+                run_pair_verify(&mut self.session, &client_id, signing_seed).await?
+            }
+            Err(e) => return Err(e),
         };
+
+        AirPlay2Connection::finalize_encrypted(
+            self.device,
+            self.ip,
+            self.session,
+            verify_keys,
+            self.ssrc,
+        )
+    }
+}
+
+async fn run_pair_verify(
+    session: &mut RtspSession,
+    client_id: &[u8],
+    signing_seed: [u8; 32],
+) -> Result<HapSessionKeys> {
+    let mut pv = PairVerifyClient::new(client_id.to_vec(), signing_seed);
+    let m1 = pv.build_m1();
+    let m2_resp = session.post_tlv_hkp("/pair-verify", 3, m1).await?;
+    if m2_resp.status_code == 401 || m2_resp.status_code == 403 || m2_resp.status_code == 470 {
+        return Err(AirPlayError::AuthFailed(format!(
+            "Pair-Verify M1 rejected (HTTP {})",
+            m2_resp.status_code
+        )));
+    }
+    if m2_resp.status_code != 200 {
+        return Err(AirPlayError::Rtsp {
+            status: m2_resp.status_code,
+            message: format!("Pair-Verify M1 failed: {}", m2_resp.reason),
+        });
+    }
+    let m3 = pv.process_m2_build_m3(&m2_resp.body)?;
+    let m4_resp = session.post_tlv_hkp("/pair-verify", 3, m3).await?;
+    if m4_resp.status_code == 401 || m4_resp.status_code == 403 || m4_resp.status_code == 470 {
+        return Err(AirPlayError::AuthFailed(format!(
+            "Pair-Verify M3 rejected (HTTP {})",
+            m4_resp.status_code
+        )));
+    }
+    if m4_resp.status_code != 200 {
+        return Err(AirPlayError::Rtsp {
+            status: m4_resp.status_code,
+            message: format!("Pair-Verify M3 failed: {}", m4_resp.reason),
+        });
+    }
+    pv.process_m4(&m4_resp.body)
+}
+
+enum TransientAttempt {
+    Paired(HapSessionKeys),
+    AuthRejected { status: u16, tlv_error: Option<u8> },
+    Backoff,
+}
+
+async fn try_transient_pair_setup(
+    session: &mut RtspSession,
+    secret: &str,
+    send_pin_start: bool,
+) -> Result<TransientAttempt> {
+    if send_pin_start {
+        let _ = session.post_pair_pin_start_hkp(4).await;
+    }
+    let mut ps = PairSetupClient::new_transient_with_secret(secret)?;
+    let m1 = ps.build_m1();
+    let m2_resp = session.post_tlv_hkp("/pair-setup", 4, m1).await?;
+    if m2_resp.status_code == 401 || m2_resp.status_code == 403 || m2_resp.status_code == 470 {
+        return Ok(TransientAttempt::AuthRejected {
+            status: m2_resp.status_code,
+            tlv_error: PairSetupClient::tlv_error_code(&m2_resp.body),
+        });
+    }
+    if m2_resp.status_code != 200 {
+        return Err(AirPlayError::Rtsp {
+            status: m2_resp.status_code,
+            message: format!("Pair-Setup M1 failed: {}", m2_resp.reason),
+        });
+    }
+    if let Some(code) = PairSetupClient::tlv_error_code(&m2_resp.body) {
+        if code == 0x03 {
+            return Ok(TransientAttempt::Backoff);
+        }
+        if code == 0x02 || code == 0x06 {
+            return Ok(TransientAttempt::AuthRejected {
+                status: 200,
+                tlv_error: Some(code),
+            });
+        }
+    }
+    let m3 = ps.process_m2_build_m3(&m2_resp.body)?;
+    let m4_resp = session.post_tlv_hkp("/pair-setup", 4, m3).await?;
+    if m4_resp.status_code == 401 || m4_resp.status_code == 403 || m4_resp.status_code == 470 {
+        return Ok(TransientAttempt::AuthRejected {
+            status: m4_resp.status_code,
+            tlv_error: PairSetupClient::tlv_error_code(&m4_resp.body),
+        });
+    }
+    if m4_resp.status_code != 200 {
+        return Err(AirPlayError::Rtsp {
+            status: m4_resp.status_code,
+            message: format!("Pair-Setup M3 failed: {}", m4_resp.reason),
+        });
+    }
+    if let Some(code) = PairSetupClient::tlv_error_code(&m4_resp.body) {
+        if code == 0x03 {
+            return Ok(TransientAttempt::Backoff);
+        }
+        if code == 0x02 || code == 0x06 {
+            return Ok(TransientAttempt::AuthRejected {
+                status: 200,
+                tlv_error: Some(code),
+            });
+        }
+    }
+    let keys = ps.process_m4_transient(&m4_resp.body)?;
+    Ok(TransientAttempt::Paired(keys))
+}
+
+impl AirPlay2Connection {
+    fn finalize_encrypted(
+        device: DeviceDescriptor,
+        ip: IpAddr,
+        mut session: RtspSession,
+        keys: HapSessionKeys,
+        ssrc: u32,
+    ) -> Result<Self> {
+        let port = device.airplay_port;
         session.enable_encryption(keys.into_stream_cipher());
         tracing::info!("AirPlay2 paired with {ip}:{port}, control encryption enabled");
 
@@ -149,6 +366,182 @@ impl AirPlay2Connection {
             session_uuid,
             event_stop_tx: None,
         })
+    }
+
+    pub async fn begin_connect_and_pair(
+        device: DeviceDescriptor,
+        ip: IpAddr,
+        password: Option<&str>,
+        data_dir: Option<&Path>,
+    ) -> Result<ConnectOutcome> {
+        let port = device.airplay_port;
+        let ssrc: u32 = rand::random();
+        let mut session = RtspSession::connect(SocketAddr::new(ip, port), ssrc).await?;
+
+        // 1. GET /info to inspect live model, deviceID, and authentication statusFlags.
+        let info_resp = session.request(RtspRequest::new("GET", "/info")).await?;
+        let (live_model, status_flags, live_device_key) = info_resp
+            .body_as_plist()
+            .ok()
+            .and_then(|v| {
+                let d = v.as_dictionary()?;
+                let model = d
+                    .get("model")
+                    .and_then(|x| x.as_string())
+                    .unwrap_or("")
+                    .to_string();
+                let sf = d
+                    .get("statusFlags")
+                    .and_then(|x| x.as_unsigned_integer())
+                    .unwrap_or(0);
+                let key = d
+                    .get("deviceID")
+                    .and_then(|x| x.as_string())
+                    .or_else(|| d.get("macAddress").and_then(|x| x.as_string()))
+                    .or_else(|| d.get("pi").and_then(|x| x.as_string()))
+                    .unwrap_or("")
+                    .to_string();
+                Some((model, sf, key))
+            })
+            .unwrap_or_default();
+
+        let live_pw_required = (status_flags & 0x80) != 0 || device.password_required;
+        // Bit 3 (0x08 = OneTimePairingRequired) / Bit 9 (0x200 = PINRequired) on Apple TV / AirPlay 2.
+        let live_pin_required = (status_flags & 0x08) != 0 || (status_flags & 0x200) != 0;
+        let is_homepod = live_model.starts_with("AudioAccessory") || device.is_homepod();
+        let ip_str = ip.to_string();
+        let device_key = if !live_device_key.is_empty() {
+            live_device_key
+        } else if !device.id.is_empty() {
+            device.id.clone()
+        } else {
+            ip_str.clone()
+        };
+
+        tracing::info!(
+            "AirPlay2 GET /info {ip}:{port} -> {} (model={live_model}, statusFlags=0x{status_flags:X}, pw={live_pw_required}, pin={live_pin_required}, key={device_key})",
+            info_resp.status_code
+        );
+
+        // 2. Fast-path: reuse saved long-term Ed25519 pairing via POST /pair-verify (M1..M4).
+        if password.is_none() {
+            if let Some(dir) = data_dir {
+                let store = PairingStore::new(dir);
+                if let Some(record) = store.get(&[&device_key, &ip_str]) {
+                    if let Some(seed) = record.signing_seed() {
+                        tracing::info!(
+                            "Trying persisted HAP Pair-Verify for {ip} ({device_key})"
+                        );
+                        match run_pair_verify(&mut session, &record.client_id_bytes(), seed).await {
+                            Ok(keys) => {
+                                return Ok(ConnectOutcome::Connected(Self::finalize_encrypted(
+                                    device, ip, session, keys, ssrc,
+                                )?));
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Saved HAP Pair-Verify failed for {ip} ({device_key}): {e}; clearing stale pairing"
+                                );
+                                store.remove(&[&device_key, &ip_str]);
+                                session = RtspSession::connect(SocketAddr::new(ip, port), ssrc).await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Password flow (HomePod / Apple TV "Require Password" in Home app).
+        if live_pw_required && password.is_none() {
+            tracing::info!("Receiver {ip} requires AirPlay access password (statusFlags=0x{status_flags:X}); prompting user without transient probe");
+            return Ok(ConnectOutcome::NeedPassword { rejected: false });
+        }
+
+        if let Some(pw) = password {
+            match try_transient_pair_setup(&mut session, pw, is_homepod).await? {
+                TransientAttempt::Paired(keys) => {
+                    return Ok(ConnectOutcome::Connected(Self::finalize_encrypted(
+                        device, ip, session, keys, ssrc,
+                    )?));
+                }
+                TransientAttempt::Backoff => {
+                    return Err(AirPlayError::AuthBackoff(
+                        "Receiver temporarily rate-limited password attempts (Backoff 0x03). Wait a few seconds and retry.".into(),
+                    ));
+                }
+                TransientAttempt::AuthRejected { status, tlv_error } => {
+                    tracing::warn!(
+                        "AirPlay2 password rejected by {ip} (HTTP {status}, tlv_error={tlv_error:?})"
+                    );
+                    return Ok(ConnectOutcome::NeedPassword { rejected: true });
+                }
+            }
+        }
+
+        // 4. Known interactive PIN required (e.g. Apple TV statusFlags 0x08 / 0x200).
+        if live_pin_required {
+            let pin_resp = session.post_pair_pin_start_hkp(3).await?;
+            tracing::info!(
+                "AirPlay2 POST /pair-pin-start (HKP 3) for {ip} -> HTTP {}",
+                pin_resp.status_code
+            );
+            return Ok(ConnectOutcome::NeedPin(PendingPinSession {
+                device,
+                ip,
+                device_key,
+                ssrc,
+                session,
+            }));
+        }
+
+        // 5. Default transient pairing ("3939").
+        // CRITICAL: Never send POST /pair-pin-start before transient on non-HomePod receivers (e.g. Apple TV),
+        // otherwise tvOS displays an on-screen PIN before we even know whether transient pairing is allowed.
+        match try_transient_pair_setup(&mut session, "3939", is_homepod).await? {
+            TransientAttempt::Paired(keys) => {
+                Ok(ConnectOutcome::Connected(Self::finalize_encrypted(
+                    device, ip, session, keys, ssrc,
+                )?))
+            }
+            TransientAttempt::Backoff => Err(AirPlayError::AuthBackoff(
+                "Receiver temporarily rate-limited pairing attempts (Backoff 0x03). Wait a few seconds and retry.".into(),
+            )),
+            TransientAttempt::AuthRejected { status, tlv_error } => {
+                tracing::info!(
+                    "Transient pairing rejected by {ip} (HTTP {status}, tlv_error={tlv_error:?}); escalating to interactive auth"
+                );
+                if live_pw_required {
+                    return Ok(ConnectOutcome::NeedPassword { rejected: false });
+                }
+                // Re-open a clean RTSP TCP session and request on-screen PIN display (X-Apple-HKP: 3).
+                let mut pin_session = RtspSession::connect(SocketAddr::new(ip, port), ssrc).await?;
+                let pin_resp = pin_session.post_pair_pin_start_hkp(3).await?;
+                tracing::info!(
+                    "AirPlay2 POST /pair-pin-start (HKP 3) after transient rejection for {ip} -> HTTP {}",
+                    pin_resp.status_code
+                );
+                Ok(ConnectOutcome::NeedPin(PendingPinSession {
+                    device,
+                    ip,
+                    device_key,
+                    ssrc,
+                    session: pin_session,
+                }))
+            }
+        }
+    }
+
+    pub async fn connect_and_pair(device: DeviceDescriptor, ip: IpAddr, pin: Option<&str>) -> Result<Self> {
+        match Self::begin_connect_and_pair(device, ip, pin, None).await? {
+            ConnectOutcome::Connected(conn) => Ok(conn),
+            ConnectOutcome::NeedPassword { rejected: false } => {
+                Err(AirPlayError::AuthRequired("PASSWORD".into()))
+            }
+            ConnectOutcome::NeedPassword { rejected: true } => {
+                Err(AirPlayError::PasswordRejected("Password rejected".into()))
+            }
+            ConnectOutcome::NeedPin(_) => Err(AirPlayError::AuthRequired("PIN".into())),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,7 +856,12 @@ impl AirPlay2Connection {
     pub async fn feedback_rtt_ms(&mut self) -> Result<f64> {
         let t0 = Instant::now();
         let req = RtspRequest::new("POST", "/feedback");
-        let resp = self.session.request(req).await?;
+        // Conservative 4s timeout for periodic LAN keepalive (normal RTT 2-30ms),
+        // followed by probe_receiver_info (1.5s) before declaring offline.
+        let resp = self
+            .session
+            .request_with_timeout(req, Duration::from_secs(4))
+            .await?;
         let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if resp.status_code != 200 {
             return Err(AirPlayError::Rtsp {
@@ -474,13 +872,20 @@ impl AirPlay2Connection {
         Ok(rtt_ms)
     }
 
-    pub async fn teardown(&mut self) -> Result<()> {
+    pub fn stop_event_channel(&mut self) {
         if let Some(tx) = self.event_stop_tx.take() {
             let _ = tx.send(true);
         }
+    }
+
+    pub async fn teardown(&mut self) -> Result<()> {
+        self.stop_event_channel();
         let uri = self.session.session_uri.clone();
         let req = RtspRequest::new("TEARDOWN", &uri);
-        let _ = self.session.request(req).await;
+        let _ = self
+            .session
+            .request_with_timeout(req, Duration::from_millis(1200))
+            .await;
         Ok(())
     }
 }

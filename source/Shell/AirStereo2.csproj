@@ -16,7 +16,7 @@
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition><EnableDefaultPageItems>false</EnableDefaultPageItems>
     <StartupObject>AirStereo2.Program</StartupObject><EnablePriGenTooling>true</EnablePriGenTooling>
     <NuGetAudit>false</NuGetAudit><NoWarn>$(NoWarn);CA1416</NoWarn>
-    <Version>1.1.1</Version><AssemblyVersion>1.1.1.0</AssemblyVersion><FileVersion>1.1.1.0</FileVersion>
+    <Version>1.1.2</Version><AssemblyVersion>1.1.2.0</AssemblyVersion><FileVersion>1.1.2.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <ApplicationDefinition Include="App.xaml" />
@@ -24,7 +24,10 @@
     <Page Include="SettingsView.xaml"><Generator>MSBuild:Compile</Generator><XamlRuntime>$(DefaultXamlRuntime)</XamlRuntime></Page>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <ProjectReference Include="..\Core\AirStereo2.Core.csproj" />
-    <Content Include="AirStereo2.ico;TrayDark.ico;TrayLight.ico;SupportTeaQr.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="AirStereo2.ico;TrayDark.ico;TrayLight.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Remove="SupportTeaQr.png" />
+    <None Remove="SupportTeaQr.png" />
+    <None Include="SupportTeaQr.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
 

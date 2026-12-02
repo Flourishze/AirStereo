@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-audio"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "airplay-crypto",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-client"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-audio",
  "airplay-core",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "serde",
  "thiserror",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-crypto"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "aes",
  "airplay-core",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-discovery"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "if-addrs",
@@ -104,19 +104,21 @@ dependencies = [
 
 [[package]]
 name = "airplay-pairing"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "airplay-crypto",
  "ed25519-dalek",
  "rand",
+ "serde",
+ "serde_json",
  "thiserror",
  "x25519-dalek",
 ]
 
 [[package]]
 name = "airplay-resampler"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "rubato",
@@ -125,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-rtsp"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "airplay-crypto",
@@ -138,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-timing"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-core",
  "parking_lot",
@@ -149,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "airstereo2-backend"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "airplay-audio",
  "airplay-client",

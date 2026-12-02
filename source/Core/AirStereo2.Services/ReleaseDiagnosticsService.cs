@@ -39,9 +39,9 @@ public sealed class ReleaseDiagnosticsService
 
 	private static readonly Regex AuthorizationLinePattern = new Regex("(?im)\\bauthorization\\s*[:=]\\s*[^\\r\\n]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-	private static readonly string AppDataDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+	private static readonly string AppDataDirectory = AppDataLocation.AppDataDirectory;
 
-	private static readonly string LocalAppDataDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+	private static readonly string LocalAppDataDirectory = AppDataLocation.AppDataDirectory;
 
 	public const string SessionSummaryFileName = "session-health-info.json";
 

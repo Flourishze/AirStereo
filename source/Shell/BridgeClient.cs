@@ -5,7 +5,7 @@ namespace AirStereo2;
 
 /// <summary>
 /// Pure in-process client adapter connecting the WinUI 3 Shell directly to <see cref="CoreEngineHost"/>
-/// (two-process architecture: AirStereo2.exe + AirStereo2.Engine.exe).
+/// (2-process architecture: AirStereo2.exe + AirStereo2.Engine.exe, zero Bridge process or closed-source DLL).
 /// </summary>
 internal sealed class BridgeClient : IDisposable
 {
@@ -98,4 +98,3 @@ internal static class JsonRead
     internal static double Number(this JsonElement e, string name, double fallback = 0) => e.Field(name) is { ValueKind: JsonValueKind.Number } v ? v.GetDouble() : fallback;
     internal static JsonElement[] List(this JsonElement e, string name) => e.Field(name) is { ValueKind: JsonValueKind.Array } v ? v.EnumerateArray().ToArray() : Array.Empty<JsonElement>();
 }
-

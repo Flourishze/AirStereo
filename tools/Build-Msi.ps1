@@ -5,7 +5,7 @@
 param(
     [string]$PayloadDirectory = 'dist\release',
     [string]$OutputDirectory = 'dist',
-    [string]$Version = '1.1.1',
+    [string]$Version = '1.1.2',
     [string]$OutputFileName = '',
     [string]$PackagesRoot = '',
     [string]$WixExe = 'wix-tools\wix-4.0.6\tools\net6.0\any\wix.exe',

@@ -36,7 +36,15 @@ impl RtspSession {
         self.conn.local_addr()
     }
 
-    pub async fn request(&mut self, mut req: RtspRequest) -> Result<RtspResponse> {
+    pub async fn request(&mut self, req: RtspRequest) -> Result<RtspResponse> {
+        self.request_with_timeout(req, self.timeout).await
+    }
+
+    pub async fn request_with_timeout(
+        &mut self,
+        mut req: RtspRequest,
+        timeout: Duration,
+    ) -> Result<RtspResponse> {
         self.cseq += 1;
         req.headers.insert("CSeq".into(), self.cseq.to_string());
         req.headers
@@ -54,7 +62,7 @@ impl RtspSession {
         req.headers
             .entry("Active-Remote".into())
             .or_insert_with(|| self.active_remote.clone());
-        self.conn.send_request(&req, self.timeout).await
+        self.conn.send_request(&req, timeout).await
     }
 
     pub async fn post_plist(&mut self, path: &str, value: &plist::Value) -> Result<RtspResponse> {
@@ -68,15 +76,23 @@ impl RtspSession {
     }
 
     pub async fn post_tlv(&mut self, path: &str, tlv: Vec<u8>) -> Result<RtspResponse> {
+        self.post_tlv_hkp(path, 4, tlv).await
+    }
+
+    pub async fn post_tlv_hkp(&mut self, path: &str, hkp: u8, tlv: Vec<u8>) -> Result<RtspResponse> {
         let req = RtspRequest::new("POST", path)
-            .header("X-Apple-HKP", "4")
+            .header("X-Apple-HKP", hkp.to_string())
             .body("application/octet-stream", tlv);
         self.request(req).await
     }
 
     pub async fn post_pair_pin_start(&mut self) -> Result<RtspResponse> {
+        self.post_pair_pin_start_hkp(4).await
+    }
+
+    pub async fn post_pair_pin_start_hkp(&mut self, hkp: u8) -> Result<RtspResponse> {
         let req = RtspRequest::new("POST", "/pair-pin-start")
-            .header("X-Apple-HKP", "4")
+            .header("X-Apple-HKP", hkp.to_string())
             .header("Content-Type", "application/octet-stream")
             .header("Content-Length", "0");
         self.request(req).await

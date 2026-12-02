@@ -52,8 +52,8 @@ impl EventEmitter {
         self.emit(
             "Engine",
             "BUILD",
-            json!({ "version": "1.1.1.0", "source": "open-rust" }),
-            "1.1.1.0 open-rust mit",
+            json!({ "version": "1.1.2.0", "source": "open-rust" }),
+            "1.1.2.0 open-rust mit",
         );
     }
 

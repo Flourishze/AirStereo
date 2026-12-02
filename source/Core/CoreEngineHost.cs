@@ -24,7 +24,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace AirStereo2;
 
 /// <summary>
-/// In-process engine host bridging the WinUI 3 shell with AirStereo2.Engine.exe.
+/// Pure-source in-process engine host replacing the legacy AirStereo2.Bridge.exe + closed-source engine\AirStereo2.dll.
 /// Runs inside AirStereo2.exe and talks directly to AirStereo2.Engine.exe (2-process architecture).
 /// </summary>
 public sealed class CoreEngineHost : IDisposable
@@ -145,7 +145,7 @@ public sealed class CoreEngineHost : IDisposable
         _streamer.LogReceived += Log;
         _mute.Start();
         _media.Start();
-        Log("AirStereo2 1.1.1 音频与设备服务已就绪（AirStereo2.Engine.exe）");
+        Log("AirStereo2 1.1.2 音频与设备服务已就绪（AirStereo2.Engine.exe）");
 
         _snapshotTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -170,73 +170,95 @@ public sealed class CoreEngineHost : IDisposable
         _dispatcher.BeginInvoke(new Action(Snapshot));
     }
 
+    private readonly SemaphoreSlim _dialogLock = new(1, 1);
+
     private void WireDialogs()
     {
         AppDialogService.OnNoticeAsync = async (_, title, message, ct) =>
         {
             Log($"[{title}] {message}");
             string closeLabel = LocalizationManager.Instance.GetString("Dialog_Close", "Close");
-            await ShowWinUiDialogAsync(
-                title,
-                null,
-                closeLabel,
-                new object[] { new { type = "text", text = SanitizeDialogText(message) } },
-                ct);
+            await _dialogLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await ShowWinUiDialogCoreAsync(
+                    title,
+                    null,
+                    closeLabel,
+                    new object[] { new { type = "text", text = SanitizeDialogText(message) } },
+                    ct).ConfigureAwait(false);
+            }
+            finally { _dialogLock.Release(); }
         };
 
         AppDialogService.OnConfirm = async (_, title, message, _, primaryText, closeText, _, ct) =>
         {
-            string res = await ShowWinUiDialogAsync(
-                title,
-                primaryText ?? LocalizationManager.Instance.GetString("Dialog_OK", "OK"),
-                closeText ?? LocalizationManager.Instance.GetString("Dialog_Cancel", "Cancel"),
-                new object[] { new { type = "text", text = SanitizeDialogText(message) } },
-                ct);
-            return string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase);
+            await _dialogLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                string res = await ShowWinUiDialogCoreAsync(
+                    title,
+                    primaryText ?? LocalizationManager.Instance.GetString("Dialog_OK", "OK"),
+                    closeText ?? LocalizationManager.Instance.GetString("Dialog_Cancel", "Cancel"),
+                    new object[] { new { type = "text", text = SanitizeDialogText(message) } },
+                    ct).ConfigureAwait(false);
+                return string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase);
+            }
+            finally { _dialogLock.Release(); }
         };
 
         AppDialogService.OnPrompt = async (title, message, defaultValue, primaryText, closeText, maxLength, ct) =>
         {
-            _dialogValues.Clear();
-            _dialogValues[0] = defaultValue ?? "";
-            string res = await ShowWinUiDialogAsync(
-                title,
-                primaryText ?? "确定",
-                closeText ?? "取消",
-                new object[]
-                {
-                    new { type = "text", text = SanitizeDialogText(message) },
-                    new { type = "input", id = 0, text = defaultValue ?? "", maxLength, multiline = false }
-                },
-                ct);
-            if (!string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase)) return null;
-            return _dialogValues.TryGetValue(0, out var v) ? v?.ToString() ?? "" : "";
+            await _dialogLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                _dialogValues.Clear();
+                _dialogValues[0] = defaultValue ?? "";
+                string res = await ShowWinUiDialogCoreAsync(
+                    title,
+                    primaryText ?? LocalizationManager.Instance.GetString("Dialog_OK", "OK"),
+                    closeText ?? LocalizationManager.Instance.GetString("Dialog_Cancel", "Cancel"),
+                    new object[]
+                    {
+                        new { type = "text", text = SanitizeDialogText(message) },
+                        new { type = "input", id = 0, text = defaultValue ?? "", maxLength, multiline = false }
+                    },
+                    ct).ConfigureAwait(false);
+                if (!string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase)) return null;
+                return _dialogValues.TryGetValue(0, out var v) ? v?.ToString() ?? "" : "";
+            }
+            finally { _dialogLock.Release(); }
         };
 
         AppDialogService.OnPromptPassword = async (title, message, rememberText, rememberByDefault, primaryText, closeText, errorText, ct) =>
         {
-            _dialogValues.Clear();
-            _dialogValues[0] = "";
-            _dialogValues[1] = rememberByDefault;
-            var fields = new List<object> { new { type = "text", text = SanitizeDialogText(message) } };
-            if (!string.IsNullOrWhiteSpace(errorText))
-                fields.Add(new { type = "text", text = SanitizeDialogText(errorText) });
-            fields.Add(new { type = "password", id = 0, maxLength = 128 });
-            fields.Add(new { type = "check", id = 1, text = SanitizeDialogText(rememberText), value = rememberByDefault });
-            string res = await ShowWinUiDialogAsync(
-                title,
-                primaryText ?? "确定",
-                closeText ?? "取消",
-                fields.ToArray(),
-                ct);
-            if (!string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase)) return null;
-            string pwd = _dialogValues.TryGetValue(0, out var pv) ? pv?.ToString() ?? "" : "";
-            bool rem = _dialogValues.TryGetValue(1, out var rv) && rv is bool b && b;
-            return (pwd, rem);
+            await _dialogLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                _dialogValues.Clear();
+                _dialogValues[0] = "";
+                _dialogValues[1] = rememberByDefault;
+                var fields = new List<object> { new { type = "text", text = SanitizeDialogText(message) } };
+                if (!string.IsNullOrWhiteSpace(errorText))
+                    fields.Add(new { type = "text", text = SanitizeDialogText(errorText) });
+                fields.Add(new { type = "password", id = 0, maxLength = 128 });
+                fields.Add(new { type = "check", id = 1, text = SanitizeDialogText(rememberText), value = rememberByDefault });
+                string res = await ShowWinUiDialogCoreAsync(
+                    title,
+                    primaryText ?? LocalizationManager.Instance.GetString("Dialog_OK", "OK"),
+                    closeText ?? LocalizationManager.Instance.GetString("Dialog_Cancel", "Cancel"),
+                    fields.ToArray(),
+                    ct).ConfigureAwait(false);
+                if (!string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase)) return null;
+                string pwd = _dialogValues.TryGetValue(0, out var pv) ? pv?.ToString() ?? "" : "";
+                bool rem = _dialogValues.TryGetValue(1, out var rv) && rv is bool b && b;
+                return (pwd, rem);
+            }
+            finally { _dialogLock.Release(); }
         };
     }
 
-    private async Task<string> ShowWinUiDialogAsync(string title, string? primary, string? close, object[] fields, CancellationToken ct)
+    private async Task<string> ShowWinUiDialogCoreAsync(string title, string? primary, string? close, object[] fields, CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         int id = Interlocked.Increment(ref _dialogId);
@@ -1077,4 +1099,3 @@ public sealed class CoreEngineHost : IDisposable
         try { _dispatcher.Dispose(); } catch { }
     }
 }
-

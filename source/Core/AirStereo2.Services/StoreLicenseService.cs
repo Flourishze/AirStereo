@@ -213,39 +213,8 @@ public sealed class StoreLicenseService : IDisposable
 
 	public bool TryAuthorizeNewConnection(out string reason)
 	{
-		if (IsDevelopmentPackage())
-		{
-			reason = string.Empty;
-			return true;
-		}
-		StoreLicenseSnapshot current = Current;
-		LocalizationManager instance = LocalizationManager.Instance;
-		if (current.EntitlementState == StoreEntitlementState.Trial)
-		{
-			DateTimeOffset? expirationDate = current.ExpirationDate;
-			if (expirationDate.HasValue)
-			{
-				DateTimeOffset valueOrDefault = expirationDate.GetValueOrDefault();
-				if (valueOrDefault <= DateTimeOffset.Now)
-				{
-					reason = instance.GetString("License_TrialExpired", "The Microsoft Store trial has expired.");
-					return false;
-				}
-			}
-		}
-		if (current.AllowsNewConnections)
-		{
-			reason = string.Empty;
-			return true;
-		}
-		reason = current.EntitlementState switch
-		{
-			StoreEntitlementState.Expired => instance.GetString("License_TrialExpired", "The Microsoft Store trial has expired."), 
-			StoreEntitlementState.Inactive => instance.GetString("License_Inactive", "The Microsoft Store license is inactive."), 
-			StoreEntitlementState.Unknown => instance.GetString("License_Checking", "The Microsoft Store license is still being checked."), 
-			_ => instance.GetString("License_Unavailable", "The Microsoft Store license could not be verified. Please refresh it in Settings."), 
-		};
-		return false;
+		reason = string.Empty;
+		return true;
 	}
 
 	private async void OnOfflineLicensesChanged(StoreContext sender, object args)

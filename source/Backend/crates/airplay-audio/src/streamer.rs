@@ -562,6 +562,10 @@ impl AudioStreamer {
                     let mut silence_wake_armed = true;
                     let mut standby_silence_since: Option<Instant> = None;
                     let mut was_in_standby = false;
+                    let mut empty_queue_streak: u32 = 0;
+                    let mut resume_preroll_armed = pending_packets.is_empty();
+                    let mut resume_preroll_wait_ticks: u32 = 0;
+                    let mut last_underrun_log = Instant::now() - Duration::from_secs(10);
 
                     while !stop_c.load(Ordering::Relaxed) {
                         // Drain captured WASAPI audio into 352-frame packets; 14-pkt cap matches original 8+6 queue
@@ -611,9 +615,38 @@ impl AudioStreamer {
                             }
                         }
 
-                        let (mut pcm_i16, is_concealed) = match pending_packets.pop_front() {
-                            Some(p) => (p, false),
-                            None => (silence_packet.clone(), true),
+                        let (mut pcm_i16, is_concealed, is_preroll_hold) = if resume_preroll_armed {
+                            if pending_packets.len() >= 2
+                                || (!pending_packets.is_empty() && resume_preroll_wait_ticks >= 2)
+                            {
+                                resume_preroll_armed = false;
+                                resume_preroll_wait_ticks = 0;
+                                empty_queue_streak = 0;
+                                (pending_packets.pop_front().unwrap(), false, false)
+                            } else {
+                                if !pending_packets.is_empty() {
+                                    resume_preroll_wait_ticks =
+                                        resume_preroll_wait_ticks.saturating_add(1);
+                                } else {
+                                    resume_preroll_wait_ticks = 0;
+                                }
+                                (silence_packet.clone(), true, true)
+                            }
+                        } else {
+                            match pending_packets.pop_front() {
+                                Some(p) => {
+                                    empty_queue_streak = 0;
+                                    (p, false, false)
+                                }
+                                None => {
+                                    empty_queue_streak = empty_queue_streak.saturating_add(1);
+                                    if empty_queue_streak >= 4 {
+                                        resume_preroll_armed = true;
+                                        resume_preroll_wait_ticks = 0;
+                                    }
+                                    (silence_packet.clone(), true, false)
+                                }
+                            }
                         };
 
                         // Per-frame 16-bit PCM RMS (runner.rs 0x140350f50)
@@ -625,6 +658,8 @@ impl AudioStreamer {
                         };
 
                         let slot_now = Instant::now();
+                        // Track whether audio was actively playing right before this packet (for accurate underrun detection).
+                        let was_actively_playing = !silence_wake_armed && !was_in_standby;
                         // Silence-wake & re-anchor detector (runner.rs 0x140350f85..0x140353098)
                         let audible = rms >= 25.0 || tone_c.load(Ordering::Relaxed) == 1;
                         if !audible {
@@ -665,9 +700,18 @@ impl AudioStreamer {
                             }
                         }
 
-                        // Only count underrun when audio is NOT silent/idle
-                        if is_concealed && audible && !was_in_standby {
-                            cnt_c.underruns.fetch_add(1, Ordering::Relaxed);
+                        // Count genuine mid-stream queue underruns (when audio was actively playing
+                        // and we ran out of captured packets, excluding idle/standby/resume-preroll).
+                        if is_concealed && !is_preroll_hold && was_actively_playing {
+                            let total_underruns =
+                                cnt_c.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+                            if last_underrun_log.elapsed() >= Duration::from_secs(2) {
+                                last_underrun_log = slot_now;
+                                tracing::warn!(
+                                    "AudioStreamer queue underrun during active playback (total={})",
+                                    total_underruns
+                                );
+                            }
                         }
 
                         // Standby state machine (runner.rs 0x140353254..0x1403535f4; threshold RMS = 50.0)

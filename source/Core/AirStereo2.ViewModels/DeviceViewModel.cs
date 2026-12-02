@@ -2219,6 +2219,8 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		}
 	}
 
+	private static readonly HashSet<string> _activePasswordPromptScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
 	private async Task HandleAccessPasswordRequestAsync(string ip, bool rejected)
 	{
 		StopConnectTimeout();
@@ -2228,20 +2230,36 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		{
 			AccessPasswordStore.Remove(StableId);
 		}
-		if (_passwordPromptOpen)
+		HomeViewModel home = CoreApp.GetRequiredService<HomeViewModel>();
+		DeviceGroupViewModel? group = home.FindNativeStereoGroup(this);
+		IReadOnlyList<DeviceViewModel> targets = group != null ? group.TransportMembers() : new DeviceViewModel[] { this };
+		string scopeKey = group != null ? ("group:" + string.Join("|", targets.Select((DeviceViewModel m) => m.StableId))) : ("device:" + StableId);
+		string displayName = group != null && !string.IsNullOrWhiteSpace(group.Name) ? group.Name : Name;
+		if (rejected)
+		{
+			foreach (DeviceViewModel member in targets)
+			{
+				AccessPasswordStore.Remove(member.StableId);
+			}
+		}
+		if (_passwordPromptOpen || !_activePasswordPromptScopes.Add(scopeKey))
 		{
 			return;
 		}
 		if (_disposed || SilentStartupContext.SuppressUiDialogs)
 		{
-			FailAccessPasswordConnection(ip);
+			_activePasswordPromptScopes.Remove(scopeKey);
+			foreach (DeviceViewModel member in targets)
+			{
+				member.FailAccessPasswordConnection(member.IPAddress);
+			}
 			return;
 		}
 		_passwordPromptOpen = true;
 		try
 		{
 			LocalizationManager instance = LocalizationManager.Instance;
-			(string, bool)? tuple = await AppDialogService.Instance.PromptPasswordAsync(instance.GetString("Device_PasswordTitle", "AirPlay Password"), instance.Format("Device_PasswordPrompt", "\"{0}\" is protected by an AirPlay password. Enter the password set for this speaker in the Home app.", Name), instance.GetString("Device_PasswordRemember", "Remember on this PC"), rememberByDefault: true, instance.GetString("Device_PasswordConnect", "Connect"), null, rejected ? instance.GetString("Device_PasswordIncorrect", "The speaker did not accept that password. Try again.") : null).ConfigureAwait(continueOnCapturedContext: true);
+			(string, bool)? tuple = await AppDialogService.Instance.PromptPasswordAsync(instance.GetString("Device_PasswordTitle", "AirPlay Password"), instance.Format("Device_PasswordPrompt", "\"{0}\" is protected by an AirPlay password. Enter the password set for this speaker in the Home app.", displayName), instance.GetString("Device_PasswordRemember", "Remember on this PC"), rememberByDefault: true, instance.GetString("Device_PasswordConnect", "Connect"), null, rejected ? instance.GetString("Device_PasswordIncorrect", "The speaker did not accept that password. Try again.") : null).ConfigureAwait(continueOnCapturedContext: true);
 			if (_disposed)
 			{
 				return;
@@ -2249,27 +2267,42 @@ public class DeviceViewModel : ObservableObject, IDisposable
 			if (tuple.HasValue)
 			{
 				(string, bool) valueOrDefault = tuple.GetValueOrDefault();
-				if (valueOrDefault.Item2)
+				foreach (DeviceViewModel member in targets)
 				{
-					AccessPasswordStore.Save(StableId, valueOrDefault.Item1);
+					if (valueOrDefault.Item2)
+					{
+						AccessPasswordStore.Save(member.StableId, valueOrDefault.Item1);
+					}
+					else
+					{
+						AccessPasswordStore.Remove(member.StableId);
+					}
+					member.ClearFailure();
+					member.IsConnecting = true;
+					member.StartConnectTimeout();
 				}
-				else
+				foreach (DeviceViewModel member in targets)
 				{
-					AccessPasswordStore.Remove(StableId);
+					string targetIp = !string.IsNullOrWhiteSpace(member.IPAddress) ? member.IPAddress : ip;
+					if (!string.IsNullOrWhiteSpace(targetIp))
+					{
+						AirPlayStreamer.Instance.SetAccessPassword(targetIp, valueOrDefault.Item1);
+					}
 				}
-				ClearFailure();
-				IsConnecting = true;
-				StartConnectTimeout();
-				AirPlayStreamer.Instance.SetAccessPassword(ip, valueOrDefault.Item1);
 			}
 			else
 			{
-				FailAccessPasswordConnection(ip);
+				foreach (DeviceViewModel member in targets)
+				{
+					string targetIp = !string.IsNullOrWhiteSpace(member.IPAddress) ? member.IPAddress : ip;
+					member.FailAccessPasswordConnection(targetIp);
+				}
 			}
 		}
 		finally
 		{
 			_passwordPromptOpen = false;
+			_activePasswordPromptScopes.Remove(scopeKey);
 		}
 	}
 

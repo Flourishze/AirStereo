@@ -75,16 +75,16 @@ impl Equalizer10Band {
         }
         let preamp_lin = 10.0f32.powf(self.preamp_db / 20.0);
         for pair in stereo.chunks_exact_mut(2) {
-            let mut l = pair[0] * preamp_lin;
-            let mut r = pair[1] * preamp_lin;
+            let mut l = if pair[0].is_finite() { pair[0] * preamp_lin } else { 0.0 };
+            let mut r = if pair[1].is_finite() { pair[1] * preamp_lin } else { 0.0 };
             for b in 0..10 {
                 if self.gains_db[b].abs() >= 0.01 {
                     l = self.left[b].run(l);
                     r = self.right[b].run(r);
                 }
             }
-            pair[0] = l.clamp(-1.0, 1.0);
-            pair[1] = r.clamp(-1.0, 1.0);
+            pair[0] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
+            pair[1] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
         }
     }
 }

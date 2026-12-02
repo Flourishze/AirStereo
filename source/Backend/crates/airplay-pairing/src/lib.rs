@@ -1,5 +1,6 @@
 pub mod pair_setup;
 pub mod pair_verify;
+pub mod store;
 
 use airplay_core::Result;
 use airplay_crypto::{chacha::HapStreamCipher, hkdf_sha512_32};

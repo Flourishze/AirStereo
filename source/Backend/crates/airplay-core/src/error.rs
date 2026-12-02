@@ -13,6 +13,15 @@ pub enum AirPlayError {
     #[error("Authentication required: {0}")]
     AuthRequired(String),
 
+    #[error("PIN rejected: {0}")]
+    PinRejected(String),
+
+    #[error("Password rejected: {0}")]
+    PasswordRejected(String),
+
+    #[error("Authentication rate-limited (backoff): {0}")]
+    AuthBackoff(String),
+
     #[error("Authentication failed: {0}")]
     AuthFailed(String),
 

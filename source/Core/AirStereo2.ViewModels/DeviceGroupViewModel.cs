@@ -158,7 +158,33 @@ public class DeviceGroupViewModel : ObservableObject, IDisposable
 
 	public string FailureMessage => string.Empty;
 
-	public bool IsPinRequested => false;
+	public bool IsPinRequested => Members.Any((DeviceViewModel member) => member.IsPinRequested);
+
+	public string PinCode
+	{
+		get => Members.FirstOrDefault((DeviceViewModel member) => member.IsPinRequested)?.PinCode ?? string.Empty;
+		set
+		{
+			DeviceViewModel? target = Members.FirstOrDefault((DeviceViewModel member) => member.IsPinRequested);
+			if (target != null)
+			{
+				target.PinCode = value;
+			}
+		}
+	}
+
+	public IRelayCommand SubmitPinCommand => new RelayCommand(delegate
+	{
+		Members.FirstOrDefault((DeviceViewModel member) => member.IsPinRequested)?.SubmitPinCommand.Execute(null);
+	});
+
+	public IRelayCommand CancelPinCommand => new RelayCommand(delegate
+	{
+		foreach (DeviceViewModel member in Members.Where((DeviceViewModel m) => m.IsPinRequested).ToArray())
+		{
+			member.CancelPinCommand.Execute(null);
+		}
+	});
 
 	public bool IsStandby => false;
 
@@ -755,9 +781,13 @@ public class DeviceGroupViewModel : ObservableObject, IDisposable
 		{
 			RefreshNativePairState();
 		}
-		if (e.PropertyName == "IsPinRequested" && sender is DeviceViewModel { IsPinRequested: not false })
+		if (e.PropertyName == "IsPinRequested")
 		{
-			IsExpanded = true;
+			this.OnPropertyChanged("IsPinRequested");
+			if (sender is DeviceViewModel { IsPinRequested: not false })
+			{
+				IsExpanded = true;
+			}
 		}
 		switch (e.PropertyName)
 		{
@@ -944,6 +974,10 @@ public class DeviceGroupViewModel : ObservableObject, IDisposable
 				if (item.PrepareForGroupConnect(Volume, preserveReceiverVolume))
 				{
 					list.Add(item);
+				}
+				if (!string.IsNullOrWhiteSpace(item.IPAddress) && !string.IsNullOrWhiteSpace(item.StableId) && AccessPasswordStore.TryGet(item.StableId, out string savedPassword))
+				{
+					AirPlayStreamer.Instance.SetAccessPassword(item.IPAddress, savedPassword);
 				}
 			}
 			List<CalibrationDeviceIdentity> playbackProfile = readOnlyList5.Select((DeviceViewModel member) => new CalibrationDeviceIdentity(member.StableId, member.Name, member.Model, member.SupportsAirPlay2)).ToList();

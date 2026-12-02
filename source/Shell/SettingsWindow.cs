@@ -506,6 +506,12 @@ internal sealed class SettingsWindow : Window
             try { await client.Command("FixFirewallCommand"); }
             finally { if (!closed) Refresh(); }
         };
+        Control<Button>("ClearPairings").Click += async (_, _) => {
+            var btn = Control<Button>("ClearPairings");
+            btn.IsEnabled = false;
+            try { await client.Command("ClearPairingsCommand"); }
+            finally { if (!closed) btn.IsEnabled = true; }
+        };
 
         var scroller = Control<ScrollViewer>("RecentActivityScroll");
         void Touch() { lastInteraction = DateTime.UtcNow; followPending = true; }
@@ -527,12 +533,17 @@ internal sealed class SettingsWindow : Window
         var storeBtn = Control<Button>("StoreUpdate");
         var openBtn = Control<Button>("UpdateDownload");
 
+        var supportBtn = Control<Button>("SupportTea");
+
         if (storeEdition) {
             autoNotify.Visibility = Visibility.Collapsed;
-            checkBtn.Visibility = Visibility.Collapsed;
             applyBtn.Visibility = Visibility.Collapsed;
+            openBtn.Visibility = Visibility.Collapsed;
+            supportBtn.Visibility = Visibility.Collapsed;
             storeBtn.Visibility = Visibility.Visible;
             storeBtn.Click += (_, _) => TryOpenUrl(InAppUpdater.StoreProductUrl);
+            checkBtn.Visibility = Visibility.Visible;
+            checkBtn.Click += async (_, _) => await CheckStoreUpdatesAsync();
         } else {
             autoNotify.Visibility = Visibility.Visible;
             autoNotify.IsChecked = UiPreferences.Read("autoUpdateNotify", false);
@@ -543,6 +554,8 @@ internal sealed class SettingsWindow : Window
                 if (on) _ = InAppUpdater.CheckQuietlyIfEnabledAsync(force: true);
             };
             checkBtn.Visibility = Visibility.Visible;
+            openBtn.Visibility = Visibility.Visible;
+            supportBtn.Visibility = Visibility.Visible;
             storeBtn.Visibility = Visibility.Collapsed;
             checkBtn.Click += async (_, _) => await CheckForUpdatesAsync();
             applyBtn.Click += async (_, _) => await DownloadOrCancelUpdateAsync();
@@ -557,8 +570,36 @@ internal sealed class SettingsWindow : Window
         openBtn.Click += (_, _) => TryOpenUrl(releaseTargetUrl);
         Control<Button>("OpenRepo").Click += (_, _) => TryOpenUrl(InAppUpdater.RepoHomeUrl);
         Control<Button>("OpenIssues").Click += (_, _) => TryOpenUrl(InAppUpdater.IssuesUrl);
-        Control<Button>("SupportTea").Click += async (_, _) => await ShowSupportTeaDialogAsync();
+        supportBtn.Click += async (_, _) => await ShowSupportTeaDialogAsync();
         UpdateAboutStaticTexts();
+    }
+
+    async Task CheckStoreUpdatesAsync()
+    {
+        if (checkingUpdates || closed) return;
+        checkingUpdates = true;
+        var checkBtn = Control<Button>("CheckUpdates");
+        var status = Control<TextBlock>("UpdateStatus");
+        checkBtn.IsEnabled = false;
+        WinUiLanguage.SetText(status, "正在通过 Microsoft Store 检查更新…");
+        try {
+            var ctx = Windows.Services.Store.StoreContext.GetDefault();
+            WinRT.Interop.InitializeWithWindow.Initialize(ctx, hwnd);
+            var updates = await ctx.GetAppAndOptionalStorePackageUpdatesAsync();
+            if (closed) return;
+            if (updates != null && updates.Count > 0) {
+                WinUiLanguage.SetText(status, "发现 Microsoft Store 新版本，请点击“前往 Microsoft Store 更新”进行升级。");
+            } else {
+                WinUiLanguage.Message(status, "当前已是 Microsoft Store 最新版本（{0}）。", InAppUpdater.CurrentAppVersion);
+            }
+        } catch (Exception ex) {
+            UiPreferences.Record("store-update-check: " + ex.Message);
+            if (!closed)
+                WinUiLanguage.SetText(status, "暂时无法连接 Microsoft Store 检查更新，可点击上方按钮前往商店页面查看。");
+        } finally {
+            checkingUpdates = false;
+            if (!closed) checkBtn.IsEnabled = true;
+        }
     }
 
     async Task ShowSupportTeaDialogAsync()
@@ -609,7 +650,10 @@ internal sealed class SettingsWindow : Window
         Control<TextBlock>("AboutVersion").Text = $"AirStereo2 {InAppUpdater.CurrentAppVersion}";
         if (InAppUpdater.IsStoreEdition) {
             WinUiLanguage.SetText(Control<TextBlock>("DistributionInfo"), "当前渠道：Microsoft Store 版");
-            WinUiLanguage.SetText(Control<TextBlock>("UpdateStatus"), "Microsoft Store 版本由微软商店自动管理更新，点击上方按钮可前往商店检查。");
+            WinUiLanguage.Message(Control<Button>("CheckUpdates"), "检查商店更新 · {0}", InAppUpdater.CurrentAppVersion);
+            if (!checkingUpdates) {
+                WinUiLanguage.SetText(Control<TextBlock>("UpdateStatus"), "Microsoft Store 版本由微软商店自动管理更新，可点击上方按钮检查或前往商店升级。");
+            }
         } else {
             WinUiLanguage.SetText(Control<TextBlock>("DistributionInfo"), "当前渠道：GitHub 桌面版（MSI · 支持应用内下载更新）");
             WinUiLanguage.Message(Control<Button>("CheckUpdates"), "检查更新 · {0}", InAppUpdater.CurrentAppVersion);

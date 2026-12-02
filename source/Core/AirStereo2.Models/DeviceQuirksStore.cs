@@ -10,7 +10,7 @@ public static class DeviceQuirksStore
 {
 	private static readonly object _lock = new object();
 
-	public static string QuirksFilePath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data", "speaker_rules.json");
+	public static string QuirksFilePath { get; set; } = Path.Combine(AirStereo2.Services.AppDataLocation.AppDataDirectory, "speaker_rules.json");
 
 	public static Dictionary<string, DeviceQuirksEntry> LoadAll(string? path = null)
 	{

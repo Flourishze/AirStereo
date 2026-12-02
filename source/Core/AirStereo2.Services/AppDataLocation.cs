@@ -11,7 +11,35 @@ public static class AppDataLocation
 
 	private const int ErrorInsufficientBuffer = 122;
 
-	public static string AppDataDirectory { get; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+	public static string AppDataDirectory { get; } = ResolveAppDataDirectory();
+
+	private static string ResolveAppDataDirectory()
+	{
+		if (!IsPackaged())
+		{
+			string portable = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+			try
+			{
+				Directory.CreateDirectory(portable);
+				string probe = Path.Combine(portable, ".write-probe");
+				File.WriteAllText(probe, string.Empty);
+				File.Delete(probe);
+				return portable;
+			}
+			catch
+			{
+			}
+		}
+		string roaming = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AirStereo2");
+		try
+		{
+			Directory.CreateDirectory(roaming);
+		}
+		catch
+		{
+		}
+		return roaming;
+	}
 
 	[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
 	private static extern int GetCurrentPackageFullName(ref int packageFullNameLength, char[]? packageFullName);

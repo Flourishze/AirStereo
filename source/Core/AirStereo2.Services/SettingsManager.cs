@@ -74,7 +74,7 @@ public static class SettingsManager
 
 	static SettingsManager()
 	{
-		DefaultConfigPath = (AppContext.GetData("AirStereo2.TestSettingsPath") as string) ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data", "user_options.json");
+		DefaultConfigPath = (AppContext.GetData("AirStereo2.TestSettingsPath") as string) ?? Path.Combine(AppDataLocation.AppDataDirectory, "user_options.json");
 		_config = new AppConfig();
 		_lock = new object();
 		_persistLock = new object();

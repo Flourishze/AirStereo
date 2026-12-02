@@ -1,8 +1,8 @@
 # AirStereo2
 
-[简体中文](README.md) · [Download 1.1.1](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.1)
+[简体中文](README.md) · [Download 1.1.2](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.2)
 
-**Stream audio playing on your Windows PC over your local network to compatible AirPlay / AirPlay 2 speakers.** Current release: **1.1.1** (AirStereo2).
+**Stream audio playing on your Windows PC over your local network to compatible AirPlay / AirPlay 2 speakers.** Current release: **1.1.2** (AirStereo2).
 
 AirStereo2 captures the system mix from your default Windows output device for music, video, games, and everyday applications. Select speakers from the system tray panel and start streaming with no audio file imports and no Bluetooth required.
 
@@ -10,7 +10,7 @@ AirStereo2 captures the system mix from your default Windows output device for m
 
 | Feature | Description |
 | --- | --- |
-| AirPlay 1 / AirPlay 2 support | Automatic LAN discovery and manual refresh for AirPlay and AirPlay 2 receivers; selectable `Auto (Recommended)`, `AirPlay 1 · Compatibility`, or `AirPlay 2 · Native` mode |
+| AirPlay 1 / AirPlay 2 support | Automatic LAN discovery and manual refresh for AirPlay and AirPlay 2 receivers; selectable `Auto (Recommended)`, `AirPlay 1 · Compatibility`, or `AirPlay 2 · Native` mode; supports Apple TV on-screen PIN pairing and HomePod access password authentication (DPAPI-encrypted storage) |
 | Single, multi-speaker & stereo pair | Stream full stereo to a single speaker, synchronize multiple speakers, or target native Apple stereo pairs (HomePod / HomePod mini) with BMCA PTP clock negotiation and adaptive playout lead |
 | Lossless codec & dual sample rates | Defaults to `ALAC · Lossless` with optional `PCM · Compatibility`; supports `44.1 kHz · Standard` and `48 kHz · Video passthrough` |
 | Manual / live volume control | Drag and click ✓ to apply, or enable live volume adjustment for instant updates |
@@ -36,7 +36,7 @@ AirStereo2 captures the system mix from your default Windows output device for m
 
 ## Installation
 
-- **Standalone MSI Installer**: [AirStereo2-1.1.1-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.1/AirStereo2-1.1.1-x64.msi) (~51.3 MB)
+- **Standalone MSI Installer**: [AirStereo2-1.1.2-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.2/AirStereo2-1.1.2-x64.msi) (~67.6 MB)
   - Simplified Chinese installation wizard with MIT license text and customizable install directory;
   - Detects existing installations for in-place upgrade, remembers the previous install path, and cleanly closes running instances before updating;
   - Includes a **Launch AirStereo2** option on the completion screen.
@@ -66,6 +66,6 @@ See [docs/BUILD.md](docs/BUILD.md) or run [build.ps1](build.ps1) from the reposi
 
 ## Documentation and license
 
-[1.1.1 release notes](docs/releases/v1.1.1.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[1.1.2 release notes](docs/releases/v1.1.2.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
 Licensed under the [MIT License](LICENSE). AirStereo2 is an independent project and is not affiliated with Apple. AirPlay, HomePod, and other trademarks belong to their respective owners.

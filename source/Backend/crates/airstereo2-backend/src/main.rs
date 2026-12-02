@@ -5,7 +5,8 @@ mod resolver;
 
 use airplay_audio::{AudioStreamer, StreamerHealthSnapshot, TimingAnchor};
 use airplay_client::{
-    probe_receiver_info, AirPlay2Connection, DacpServer, RaopConnection, ReceiverEvent,
+    probe_receiver_info, AirPlay2Connection, ConnectOutcome, DacpServer, PendingPinSession,
+    RaopConnection, ReceiverEvent,
 };
 use airplay_core::{AirPlayError, AudioCodec, AudioFormat, DeviceDescriptor, FrontendEndpointSelection, SampleRate};
 use airplay_timing::{NtpTimingServer, PtpMasterServer};
@@ -15,7 +16,7 @@ use commands::{parse_command, BackendCommand};
 use events::EventEmitter;
 use resolver::DeviceResolver;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,26 +66,40 @@ struct PreemptedSession {
 #[derive(Debug, Default)]
 struct AdaptivePtpLeadController {
     baseline_ms: u32,
+    initial_min_safe_ms: u32,
+    min_safe_ms: u32,
     target_ms: u32,
     applied_ms: u32,
     rtt_window: VecDeque<u32>,
     startup_ticks: u8,
     clean_ticks: u8,
+    ultra_clean_ticks: u8,
     loss_window_mask: u8,
     loss_streak: u8,
+    severe_loss_seen: bool,
+    clean_after_severe: u8,
     prev_health: Option<StreamerHealthSnapshot>,
 }
 
 impl AdaptivePtpLeadController {
     fn reset(&mut self, baseline_ms: u32) {
+        self.reset_with_floor(baseline_ms, 0);
+    }
+
+    fn reset_with_floor(&mut self, baseline_ms: u32, min_safe_ms: u32) {
         self.baseline_ms = baseline_ms;
+        self.initial_min_safe_ms = min_safe_ms;
+        self.min_safe_ms = if min_safe_ms == 0 { baseline_ms } else { min_safe_ms.min(baseline_ms) };
         self.target_ms = baseline_ms;
         self.applied_ms = baseline_ms;
         self.rtt_window.clear();
         self.startup_ticks = 0;
         self.clean_ticks = 0;
+        self.ultra_clean_ticks = 0;
         self.loss_window_mask = 0;
         self.loss_streak = 0;
+        self.severe_loss_seen = false;
+        self.clean_after_severe = 0;
         self.prev_health = None;
     }
 
@@ -97,16 +112,25 @@ impl AdaptivePtpLeadController {
         Some(v[v.len() / 2])
     }
 
-    /// Evaluate one 2-second telemetry interval; returns `Some((new_applied_ms, slew_step_ms))` when wire lead should update.
+    fn rtt_spread(&self) -> u32 {
+        if self.rtt_window.len() < 2 {
+            return 0;
+        }
+        let min_v = self.rtt_window.iter().copied().min().unwrap_or(0);
+        let max_v = self.rtt_window.iter().copied().max().unwrap_or(0);
+        max_v.saturating_sub(min_v)
+    }
+
+    /// Evaluate one 2-second telemetry interval; returns `(Option<(new_applied_ms, slew_per_sec)>, need_reanchor)`.
     fn tick(
         &mut self,
         rtt_ms: u32,
         health: &StreamerHealthSnapshot,
         is_solo_homepod: bool,
         locked: bool,
-    ) -> Option<(u32, u32)> {
+    ) -> (Option<(u32, u32)>, bool) {
         if self.baseline_ms == 0 {
-            return None;
+            return (None, false);
         }
         self.startup_ticks = self.startup_ticks.saturating_add(1);
         if self.rtt_window.len() >= 5 {
@@ -118,111 +142,189 @@ impl AdaptivePtpLeadController {
             Some(p) => p.clone(),
             None => {
                 self.prev_health = Some(health.clone());
-                return None;
+                return (None, false);
             }
         };
         self.prev_health = Some(health.clone());
 
         let d_rtx_req = health.rtx_requested.saturating_sub(prev.rtx_requested);
         let d_rtx_res = health.rtx_resent.saturating_sub(prev.rtx_resent);
-        let d_local_fault = health.underruns.saturating_sub(prev.underruns)
+        let d_send_err = health.send_errors.saturating_sub(prev.send_errors);
+        let d_local_cpu_fault = health.underruns.saturating_sub(prev.underruns)
             | health.input_drops.saturating_sub(prev.input_drops)
-            | health.decoded_drops.saturating_sub(prev.decoded_drops)
-            | health.deadline_resets.saturating_sub(prev.deadline_resets)
-            | health.send_errors.saturating_sub(prev.send_errors);
+            | health.decoded_drops.saturating_sub(prev.decoded_drops);
         let source_silence = health.source_silence_ms > 0;
 
-        // Source silence hold (`tick.c:L1485-1527`)
-        if d_rtx_req == 0 && source_silence {
-            self.loss_window_mask = 0;
-            self.loss_streak = 0;
-            return None;
+        let spread_ms = self.rtt_spread();
+        let median_rtt = self.median_rtt().unwrap_or(rtt_ms);
+        // Require LIVE high RTT (>= 35ms) or sustained high median (>= 35ms); never keep climbing on stale spread alone once RTT drops back to normal!
+        let rtt_congested = rtt_ms >= 35 || (median_rtt >= 35 && rtt_ms >= 20);
+
+        if d_rtx_req >= 60 || rtt_ms >= 250 {
+            self.severe_loss_seen = true;
+            self.clean_after_severe = 0;
+        }
+        let mut need_reanchor = false;
+        if self.severe_loss_seen && d_rtx_req == 0 && d_send_err == 0 && rtt_ms < 30 {
+            self.clean_after_severe = self.clean_after_severe.saturating_add(1);
+            if self.clean_after_severe >= 2 {
+                self.severe_loss_seen = false;
+                self.clean_after_severe = 0;
+                // Flush stale high RTT samples so recovery starts promptly
+                self.rtt_window.clear();
+                self.rtt_window.push_back(rtt_ms);
+                need_reanchor = true;
+            }
+        } else if d_rtx_req > 0 || rtt_ms >= 35 {
+            self.clean_after_severe = 0;
         }
 
-        // Fault classification (`tick.c:L7149-7215`):
-        // 0 = ReceiverLoss, 1 = LocalFault/Ambiguous, 2 = Clean
-        let kind = if d_local_fault > 0 {
-            1u8
-        } else if d_rtx_req == 0 {
-            2u8
-        } else if d_rtx_res.saturating_mul(4) < d_rtx_req.saturating_mul(3) {
+        // Source silence hold (only when network is also healthy)
+        if d_rtx_req == 0 && d_send_err == 0 && !rtt_congested && source_silence {
+            self.loss_window_mask = 0;
+            self.loss_streak = 0;
+            return (None, need_reanchor);
+        }
+
+        // Fault classification:
+        // 0 = NetworkLossOrCongestion (RTX loss, send congestion, or live high RTT)
+        // 1 = PureLocalCpuFault
+        // 2 = Clean
+        let kind = if d_rtx_req > 0 || d_send_err > 0 || rtt_congested {
+            0u8
+        } else if d_local_cpu_fault > 0 {
             1u8
         } else {
-            0u8
+            2u8
         };
 
-        let max_lead = self.baseline_ms.saturating_add(120);
+        // Allow Automatic mode to adapt smoothly up to 500 ms under severe Wi-Fi congestion
+        // (solo HomePod 50..430 ms, Apple TV 80..460 ms, stereo pair / multi-speaker 120..500 ms)
+        // while keeping per-sync slew strictly <= 3 ms/s so HomePod CoreAudio PLL never mutes.
+        let max_lead = self.baseline_ms.saturating_add(380).min(500);
+        let up_step_ms: u32 = if d_rtx_req >= 12 || rtt_ms >= 100 { 40 } else { 20 };
+
+        let rtt_driven_target = || -> u32 {
+            let eff_rtt = median_rtt.max(rtt_ms);
+            let extra = eff_rtt.saturating_mul(3) / 2;
+            let raw = self.baseline_ms.saturating_add(extra).clamp(self.baseline_ms, max_lead);
+            (((raw + 9) / 10) * 10).clamp(self.baseline_ms, max_lead)
+        };
+
+        // Stability-first anti-oscillation ratchet:
+        // If we ever experience packet loss or congestion while below the conservative baseline,
+        // immediately lift the session's safe floor (+20 ms) so we never oscillate between glitch and drop.
+        if kind == 0 && (self.target_ms < self.baseline_ms || self.applied_ms < self.baseline_ms) {
+            let raised_floor = self.applied_ms.max(self.target_ms).saturating_add(20).min(self.baseline_ms);
+            if raised_floor > self.min_safe_ms {
+                self.min_safe_ms = raised_floor;
+                self.target_ms = self.target_ms.max(self.min_safe_ms);
+                self.ultra_clean_ticks = 0;
+                tracing::info!(
+                    "Adaptive PTP ratchet: loss/congestion observed below baseline (rtt={}ms, d_rtx={}) -> raising session safe floor to {}ms",
+                    rtt_ms, d_rtx_req, self.min_safe_ms
+                );
+            }
+        }
 
         if is_solo_homepod {
-            let eff_kind = if self.startup_ticks < 9 && kind == 0 { 2 } else { kind };
+            let eff_kind = if self.startup_ticks < 4 && kind == 0 && !rtt_congested { 2 } else { kind };
             match eff_kind {
                 0 => {
+                    self.ultra_clean_ticks = 0;
                     self.loss_window_mask = (self.loss_window_mask << 1) | 1;
-                    if self.loss_window_mask.count_ones() >= 3 {
+                    let threshold = if rtt_congested || d_rtx_req >= 4 { 2 } else { 3 };
+                    if self.loss_window_mask.count_ones() >= threshold {
                         self.loss_window_mask = 0;
                         self.clean_ticks = 0;
-                        let step_cand = self.target_ms.saturating_add(20).min(max_lead);
-                        let rtt_cand = self
-                            .median_rtt()
-                            .map(|m| {
-                                let c = m.saturating_add(20).clamp(self.baseline_ms, max_lead);
-                                (((c + 9) / 10) * 10).clamp(self.baseline_ms, max_lead)
-                            })
-                            .unwrap_or(self.baseline_ms);
+                        let step_cand = self.target_ms.saturating_add(up_step_ms).min(max_lead);
+                        let rtt_cand = if rtt_congested { rtt_driven_target() } else { self.baseline_ms };
                         self.target_ms = step_cand.max(rtt_cand).max(self.baseline_ms);
                         tracing::info!(
-                            "Adaptive PTP lead: receiver loss confirmed (solo HomePod) -> target={}ms",
-                            self.target_ms
+                            "Adaptive PTP lead: congestion/loss (solo HomePod, rtt={}ms, spread={}ms, d_rtx={}/{}) -> target={}ms (max={}ms)",
+                            rtt_ms, spread_ms, d_rtx_req, d_rtx_res, self.target_ms, max_lead
                         );
                     }
                 }
                 1 => {
                     self.loss_window_mask = 0;
+                    self.ultra_clean_ticks = 0;
                 }
                 _ => {
                     self.loss_window_mask <<= 1;
-                    if self.target_ms > self.baseline_ms {
+                    if self.target_ms > self.baseline_ms && rtt_ms < 25 {
+                        self.ultra_clean_ticks = 0;
                         self.clean_ticks = self.clean_ticks.saturating_add(1);
-                        if self.clean_ticks >= 15 {
+                        if self.clean_ticks >= 3 {
                             self.clean_ticks = 0;
-                            self.target_ms = self.target_ms.saturating_sub(20).max(self.baseline_ms);
+                            self.target_ms = self.target_ms.saturating_sub(40).max(self.baseline_ms);
+                            tracing::info!(
+                                "Adaptive PTP lead: network clean (solo HomePod, rtt={}ms) -> recovering target={}ms",
+                                rtt_ms, self.target_ms
+                            );
                         }
+                    } else if self.target_ms > self.min_safe_ms && rtt_ms <= 8 && median_rtt <= 8 && spread_ms <= 6 {
+                        self.ultra_clean_ticks = self.ultra_clean_ticks.saturating_add(1);
+                        if self.ultra_clean_ticks >= 10 {
+                            self.ultra_clean_ticks = 0;
+                            self.target_ms = self.target_ms.saturating_sub(10).max(self.min_safe_ms);
+                            tracing::info!(
+                                "Adaptive PTP lead: ultra-clean LAN (solo, rtt={}ms, spread={}ms) -> gently lowering target={}ms (floor={}ms)",
+                                rtt_ms, spread_ms, self.target_ms, self.min_safe_ms
+                            );
+                        }
+                    } else {
+                        self.ultra_clean_ticks = 0;
                     }
                 }
             }
         } else {
             match kind {
                 0 => {
+                    self.ultra_clean_ticks = 0;
                     self.loss_streak = self.loss_streak.saturating_add(1);
                     self.clean_ticks = 0;
-                    if self.loss_streak >= 3 {
+                    let threshold = if rtt_congested || d_rtx_req >= 4 { 2 } else { 3 };
+                    if self.loss_streak >= threshold {
                         self.loss_streak = 0;
-                        let step_cand = self.target_ms.saturating_add(20).min(max_lead);
-                        let rtt_cand = self
-                            .median_rtt()
-                            .map(|m| {
-                                let c = m.saturating_add(20).clamp(self.baseline_ms, max_lead);
-                                (((c + 9) / 10) * 10).clamp(self.baseline_ms, max_lead)
-                            })
-                            .unwrap_or(self.baseline_ms);
+                        let step_cand = self.target_ms.saturating_add(up_step_ms).min(max_lead);
+                        let rtt_cand = if rtt_congested { rtt_driven_target() } else { self.baseline_ms };
                         self.target_ms = step_cand.max(rtt_cand).max(self.baseline_ms);
                         tracing::info!(
-                            "Adaptive PTP lead: receiver loss confirmed (group) -> target={}ms",
-                            self.target_ms
+                            "Adaptive PTP lead: congestion/loss (group, rtt={}ms, spread={}ms, d_rtx={}/{}) -> target={}ms (max={}ms)",
+                            rtt_ms, spread_ms, d_rtx_req, d_rtx_res, self.target_ms, max_lead
                         );
                     }
                 }
                 1 => {
                     self.loss_streak = 0;
+                    self.ultra_clean_ticks = 0;
                 }
                 _ => {
                     self.loss_streak = 0;
-                    if self.target_ms > self.baseline_ms {
+                    if self.target_ms > self.baseline_ms && rtt_ms < 25 {
+                        self.ultra_clean_ticks = 0;
                         self.clean_ticks = self.clean_ticks.saturating_add(1);
-                        if self.clean_ticks >= 15 {
+                        if self.clean_ticks >= 3 {
                             self.clean_ticks = 0;
-                            self.target_ms = self.baseline_ms;
+                            self.target_ms = self.target_ms.saturating_sub(40).max(self.baseline_ms);
+                            tracing::info!(
+                                "Adaptive PTP lead: network clean (group, rtt={}ms) -> recovering target={}ms",
+                                rtt_ms, self.target_ms
+                            );
                         }
+                    } else if self.target_ms > self.min_safe_ms && rtt_ms <= 8 && median_rtt <= 8 && spread_ms <= 6 {
+                        self.ultra_clean_ticks = self.ultra_clean_ticks.saturating_add(1);
+                        if self.ultra_clean_ticks >= 10 {
+                            self.ultra_clean_ticks = 0;
+                            self.target_ms = self.target_ms.saturating_sub(10).max(self.min_safe_ms);
+                            tracing::info!(
+                                "Adaptive PTP lead: ultra-clean LAN (group, rtt={}ms, spread={}ms) -> gently lowering target={}ms (floor={}ms)",
+                                rtt_ms, spread_ms, self.target_ms, self.min_safe_ms
+                            );
+                        }
+                    } else {
+                        self.ultra_clean_ticks = 0;
                     }
                 }
             }
@@ -230,33 +332,53 @@ impl AdaptivePtpLeadController {
 
         if locked {
             self.applied_ms = self.baseline_ms;
-            return None;
+            return (None, need_reanchor);
         }
 
-        let desired = self.target_ms.max(self.baseline_ms);
+        // If we just recovered from severe starvation and are re-anchoring, snap applied_ms directly to baseline_ms
+        // on the fresh session rebuild so HomePod starts clean.
+        if need_reanchor {
+            self.target_ms = self.baseline_ms;
+            self.applied_ms = self.baseline_ms;
+            tracing::info!(
+                "Adaptive PTP post-starvation re-anchor: resetting timeline cleanly to {}ms",
+                self.baseline_ms
+            );
+            return (Some((self.applied_ms, 3)), true);
+        }
+
+        let desired = self.target_ms.max(self.min_safe_ms);
         let interval_name = match kind {
             0 => "ReceiverLoss",
             1 => "LocalFault",
             _ => "Healthy",
         };
         if self.applied_ms == desired {
+            let d_decoded_drops = health.decoded_drops.saturating_sub(prev.decoded_drops);
+            let d_underruns = health.underruns.saturating_sub(prev.underruns);
             if d_rtx_req > 0 {
                 tracing::info!(
                     "Adaptive PTP hold: applied={}ms target={}ms RTT={}ms median={:?}ms interval={} rtx_req={} rtx_res={} decoded_drops={} underruns={} streak={} baseline={}ms",
                     self.applied_ms, desired, rtt_ms, self.median_rtt(), interval_name,
                     d_rtx_req, d_rtx_res,
-                    health.decoded_drops.saturating_sub(prev.decoded_drops),
-                    health.underruns.saturating_sub(prev.underruns),
+                    d_decoded_drops,
+                    d_underruns,
                     self.loss_streak, self.baseline_ms
                 );
+            } else if d_underruns > 0 || d_decoded_drops > 0 {
+                tracing::warn!(
+                    "Local audio pipeline fault: underruns=+{} decoded_drops=+{} queue_depth={} RTT={}ms applied={}ms",
+                    d_underruns, d_decoded_drops, health.queue_depth, rtt_ms, self.applied_ms
+                );
             }
-            return None;
+            return (None, false);
         }
+        // Stay strictly within HomePod CoreAudio's safe PLL pull-in limit (<= 3 ms per 1 Hz sync = 6 ms per 2 s tick)
         let prev_applied = self.applied_ms;
         let next = if self.applied_ms < desired {
-            self.applied_ms.saturating_add(3).min(desired)
+            self.applied_ms.saturating_add(6).min(desired)
         } else {
-            self.applied_ms.saturating_sub(3).max(desired)
+            self.applied_ms.saturating_sub(6).max(desired)
         };
         self.applied_ms = next;
         tracing::info!(
@@ -267,7 +389,7 @@ impl AdaptivePtpLeadController {
             health.underruns.saturating_sub(prev.underruns),
             self.loss_streak, self.baseline_ms
         );
-        Some((self.applied_ms, 3))
+        (Some((self.applied_ms, 3)), false)
     }
 }
 
@@ -277,6 +399,46 @@ impl AdaptivePtpLeadController {
 /// - Solo Apple TV: 80 ms
 /// - Solo AirPort Express 2 (`airport10,`): 60 ms
 /// - Classic RAOP fallback: 220 ms
+fn compute_min_safe_playout_ms(
+    resolver: &DeviceResolver,
+    endpoints: &[FrontendEndpointSelection],
+    use_raop: bool,
+) -> u32 {
+    if use_raop {
+        return 120;
+    }
+    if endpoints.len() > 1 {
+        return 80; // Stereo pair / multi-speaker safe lower floor (~102 ms total UI latency)
+    }
+    if let Some(first) = endpoints.first() {
+        if let Some(dev) = resolver.resolve_hinted(first) {
+            let m = dev.model.to_ascii_lowercase();
+            let n = dev.name.to_ascii_lowercase();
+            if m.starts_with("audioaccessory") || n.contains("homepod") {
+                return 50; // Solo HomePod hardware floor (~72 ms total UI latency)
+            }
+        }
+    }
+    60
+}
+
+/// Resolve effective playout lead:
+/// - `requested_total_ms == 0` (Automatic): starts at the safe device baseline (`120 ms` group / `50 ms` solo HomePod / `80 ms` Apple TV).
+/// - `requested_total_ms > 0` (Fixed 200 / 300 / 500 / Custom): targets that exact total playback latency (`requested - 20 ms pipeline`, clamped at device safe floor).
+fn compute_target_playout_ms(
+    resolver: &DeviceResolver,
+    endpoints: &[FrontendEndpointSelection],
+    use_raop: bool,
+    requested_total_ms: u32,
+) -> u32 {
+    if requested_total_ms == 0 {
+        compute_baseline_playout_ms(resolver, endpoints, use_raop)
+    } else {
+        let floor = compute_min_safe_playout_ms(resolver, endpoints, use_raop);
+        requested_total_ms.saturating_sub(20).max(floor)
+    }
+}
+
 fn compute_baseline_playout_ms(
     resolver: &DeviceResolver,
     endpoints: &[FrontendEndpointSelection],
@@ -348,7 +510,8 @@ fn compute_protocol_window_samples(
     let a = (eff_user_ms * sr_hz) / 1000 + base_samples;
     let b = ((eff_user_ms + extra_ms) * sr_hz) / 1000;
     let lat_min = a.max(b) as u32;
-    let mut lat_max = lat_min.saturating_add(span_samples as u32);
+    let adaptive_headroom_samples = ((550 * sr_hz) / 1000) as u32;
+    let mut lat_max = lat_min.saturating_add(span_samples as u32).max(adaptive_headroom_samples);
     if let Some(cal_ms) = cal_session_max_ms {
         let cal_samples = ((cal_ms as u64 * sr_hz) / 1000) as u32;
         if cal_samples > lat_max {
@@ -426,6 +589,28 @@ impl ActiveSession {
         for (_, mut conn) in self.raop_conns.drain() {
             let _ = conn.teardown().await;
         }
+        if let Some(p) = self.ptp.take() {
+            p.stop();
+        }
+        if let Some(n) = self.ntp.take() {
+            n.stop();
+        }
+    }
+
+    /// Stop local audio/clock/event tasks immediately without sending network TEARDOWN
+    /// (used when TCP reachability has already failed or peer preempted the socket).
+    fn stop_all_local(&mut self) {
+        self.pcm_tx = None;
+        if let Some(mut c) = self.capture.take() {
+            c.stop();
+        }
+        if let Some(mut s) = self.streamer.take() {
+            s.stop();
+        }
+        for (_, mut conn) in self.ap2_conns.drain() {
+            conn.stop_event_channel();
+        }
+        self.raop_conns.clear();
         if let Some(p) = self.ptp.take() {
             p.stop();
         }
@@ -570,7 +755,7 @@ fn init_logging() -> (Option<PathBuf>, Option<tracing_appender::non_blocking::Wo
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (data_dir, _log_guard) = init_logging();
-    tracing::info!("AirStereo2.Engine 1.1.1 (open-rust) starting");
+    tracing::info!("AirStereo2.Engine 1.1.2 (open-rust) starting");
 
     let emitter = Arc::new(EventEmitter::new());
     emitter.emit_banner();
@@ -591,6 +776,7 @@ async fn main() -> anyhow::Result<()> {
     let mut auto_recovery = true;
     let mut pending_pins: HashMap<String, String> = HashMap::new();
     let mut pending_passwords: HashMap<String, String> = HashMap::new();
+    let mut pending_auth: Option<PendingAuthState> = None;
     let mut pending_codec_confirm: Option<Vec<FrontendEndpointSelection>> = None;
     let mut session_seq: u64 = 0;
     let mut active = ActiveSession {
@@ -653,9 +839,8 @@ async fn main() -> anyhow::Result<()> {
                             tracing::warn!(
                                 "Encrypted control EOF observed for {preempt_ip} (source=event-channel-preemption)"
                             );
-                            let next_takeover = next_takeover_count(&mut recent_takeover);
-                            preempted_session = trigger_preemption(
-                                &emitter, &mut active, preempt_ip, auto_recovery, next_takeover,
+                            preempted_session = handle_ap2_disconnect(
+                                &emitter, &mut active, &mut recent_takeover, preempt_ip, auto_recovery, "event-channel",
                             ).await;
                             in_standby_emitted = false;
                             auto_resync.reset();
@@ -705,7 +890,8 @@ async fn main() -> anyhow::Result<()> {
                 for (&ip, conn) in active.ap2_conns.iter_mut() {
                     match conn.feedback_rtt_ms().await {
                         Ok(rtt_ms) => {
-                            latest_rtt_ms = Some(rtt_ms.round() as u32);
+                            let rtt_u32 = rtt_ms.max(0.0).round() as u32;
+                            latest_rtt_ms = Some(latest_rtt_ms.map_or(rtt_u32, |prev| prev.max(rtt_u32)));
                             emitter.latency_telemetry(&ip.to_string(), rtt_ms, active.playout_ms);
                             if let Some(s) = &active.streamer {
                                 let reqs = s.rtx_stats.requests.load(std::sync::atomic::Ordering::Relaxed);
@@ -734,22 +920,27 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 if let Some((ip, _)) = dead_ip {
-                    let next_takeover = next_takeover_count(&mut recent_takeover);
-                    preempted_session = trigger_preemption(
-                        &emitter, &mut active, ip, auto_recovery, next_takeover,
+                    preempted_session = handle_ap2_disconnect(
+                        &emitter, &mut active, &mut recent_takeover, ip, auto_recovery, "feedback-error",
                     ).await;
                     in_standby_emitted = false;
+                    auto_resync.reset();
                     continue;
                 }
 
                 // Adaptive PTP playout lead slew (`tick.c L1452-2450`):
                 // active only on PTP sessions without manual/calibration latency override.
+                let mut need_post_starvation_rebuild = false;
                 if let (Some(rtt_ms), Some(s)) = (latest_rtt_ms, &active.streamer) {
                     if !active.ap2_conns.is_empty() && active.ptp.is_some() {
-                        let baseline = compute_baseline_playout_ms(&resolver, &active.endpoints, false)
-                            .saturating_add(render_delay_ms);
-                        if adaptive_ptp.baseline_ms != baseline {
-                            adaptive_ptp.reset(baseline);
+                        let baseline = compute_target_playout_ms(&resolver, &active.endpoints, false, render_delay_ms);
+                        let min_safe = if render_delay_ms == 0 {
+                            compute_min_safe_playout_ms(&resolver, &active.endpoints, false)
+                        } else {
+                            baseline
+                        };
+                        if adaptive_ptp.baseline_ms != baseline || adaptive_ptp.initial_min_safe_ms != min_safe {
+                            adaptive_ptp.reset_with_floor(baseline, min_safe);
                         }
                         let is_solo_homepod = active.endpoints.len() == 1
                             && active.endpoints.first().and_then(|e| resolver.resolve_hinted(e)).is_some_and(|d| {
@@ -758,7 +949,8 @@ async fn main() -> anyhow::Result<()> {
                             });
                         let locked = calibration_locked
                             || calibration_latency_ms.is_some()
-                            || profile_latency_ms.is_some();
+                            || profile_latency_ms.is_some()
+                            || render_delay_ms > 0;
                         let health = s.health_snapshot();
                         // Feed servo/drift error into AutoResyncPolicy (`resync_policy.c 0x14040bd10`)
                         let est_err_ns = health.servo_ppb.saturating_mul(20);
@@ -766,13 +958,36 @@ async fn main() -> anyhow::Result<()> {
                             tracing::warn!("AutoResyncPolicy triggered (persistent_one_sided_sync_error); requesting sync re-anchor");
                             s.request_reanchor();
                         }
-                        if let Some((new_ms, step_ms)) = adaptive_ptp.tick(rtt_ms, &health, is_solo_homepod, locked) {
+                        let (slew_opt, need_reanchor) = adaptive_ptp.tick(rtt_ms, &health, is_solo_homepod, locked);
+                        if need_reanchor && !active.endpoints.is_empty() {
+                            need_post_starvation_rebuild = true;
+                        } else if let Some((new_ms, step_ms)) = slew_opt {
                             active.playout_ms = new_ms;
                             let tgt_samples = active.actual_sr.ms_to_samples(new_ms as u64) as u32;
                             let step_samples = active.actual_sr.ms_to_samples(step_ms as u64).max(1) as u32;
                             s.set_latency_slew(tgt_samples, step_samples);
                         }
                     }
+                }
+                if need_post_starvation_rebuild {
+                    let eps = active.endpoints.clone();
+                    let lat_override = calibration_latency_ms.or(profile_latency_ms);
+                    tracing::warn!(
+                        "Post-starvation recovery: rebuilding AirPlay 2 session for {} target(s) to wake audio pipeline and reset baseline latency",
+                        eps.len()
+                    );
+                    while recv_event_rx.try_recv().is_ok() {}
+                    connect_endpoints(
+                        &emitter, &resolver, &mut active, &mut session_seq,
+                        eps, requested_codec, requested_sample_rate,
+                        render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
+                        &eq_state, standby_enabled, standby_timeout_mins,
+                        capture_enabled, &capture_device_id,
+                        &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                        &mut pending_codec_confirm, &recv_event_tx,
+                    ).await;
+                    adaptive_ptp.reset(active.playout_ms);
+                    continue;
                 }
 
                 // Also keep Classic RAOP sessions alive & report RTT / detect disconnects
@@ -839,7 +1054,8 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         if active.is_active() {
                             tracing::info!("Automatic receiver recovery succeeded!");
@@ -860,7 +1076,21 @@ async fn main() -> anyhow::Result<()> {
             next = lines.next_line() => {
                 let Ok(Some(line)) = next else { break };
                 if !line.starts_with("DEVICE_HINT ") {
-                    tracing::info!("Command: {}", line.trim());
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("PASSWORD ") {
+                        let ip_part = trimmed.split_whitespace().nth(1).unwrap_or("");
+                        let has_pw = trimmed.split_whitespace().nth(2).is_some();
+                        tracing::info!(
+                            "Command: PASSWORD {} {}",
+                            ip_part,
+                            if has_pw { "<redacted>" } else { "<cleared>" }
+                        );
+                    } else if trimmed.starts_with("PIN ") {
+                        let ip_part = trimmed.split_whitespace().nth(1).unwrap_or("");
+                        tracing::info!("Command: PIN {} <redacted>", ip_part);
+                    } else {
+                        tracing::info!("Command: {}", trimmed);
+                    }
                 }
                 match parse_command(&line) {
                     BackendCommand::IpcFormatJson3 => emitter.enable_json_v3(),
@@ -883,7 +1113,8 @@ async fn main() -> anyhow::Result<()> {
                                     render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                     &eq_state, standby_enabled, standby_timeout_mins,
                                     capture_enabled, &capture_device_id,
-                                    &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                                    &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                    &mut pending_codec_confirm, &recv_event_tx,
                                 ).await;
                                 adaptive_ptp.reset(active.playout_ms);
                             } else {
@@ -910,18 +1141,17 @@ async fn main() -> anyhow::Result<()> {
                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins,
                                 capture_enabled, &capture_device_id,
-                                &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
                         }
                     }
                     BackendCommand::Latency(ms) => {
-                        // Exact match to original `latency_main.c:L5864` & `0x1404c5d50`:
-                        // `LATENCY <ms>` sets render delay added on top of baseline (`120 ms` group / `50 ms` solo HomePod).
+                        // `LATENCY 0` = Automatic (adaptive); `LATENCY <ms>` (> 0) = exact target total playback latency.
                         render_delay_ms = ms.min(2000);
                         let use_raop = !active.raop_conns.is_empty() && active.ap2_conns.is_empty();
-                        let baseline = compute_baseline_playout_ms(&resolver, &active.endpoints, use_raop)
-                            .saturating_add(render_delay_ms);
+                        let baseline = compute_target_playout_ms(&resolver, &active.endpoints, use_raop, render_delay_ms);
                         let effective = calibration_latency_ms
                             .or(profile_latency_ms)
                             .unwrap_or(baseline);
@@ -930,13 +1160,12 @@ async fn main() -> anyhow::Result<()> {
                         if let Some(s) = &active.streamer {
                             s.set_latency_samples(active.actual_sr.ms_to_samples(effective as u64) as u32);
                         }
-                        tracing::info!("Render delay set to {}ms (effective playout={}ms)", render_delay_ms, effective);
+                        tracing::info!("Target latency set to {}ms (effective playout={}ms)", render_delay_ms, effective);
                     }
                     BackendCommand::ProfileLatency(opt_ms) => {
                         profile_latency_ms = opt_ms.map(|m| m.clamp(20, 1000));
                         let use_raop = !active.raop_conns.is_empty() && active.ap2_conns.is_empty();
-                        let baseline = compute_baseline_playout_ms(&resolver, &active.endpoints, use_raop)
-                            .saturating_add(render_delay_ms);
+                        let baseline = compute_target_playout_ms(&resolver, &active.endpoints, use_raop, render_delay_ms);
                         let effective = calibration_latency_ms
                             .or(profile_latency_ms)
                             .unwrap_or(baseline);
@@ -950,8 +1179,7 @@ async fn main() -> anyhow::Result<()> {
                     BackendCommand::CalibrationLatency(opt_ms) => {
                         calibration_latency_ms = opt_ms.map(|m| m.clamp(20, 1000));
                         let use_raop = !active.raop_conns.is_empty() && active.ap2_conns.is_empty();
-                        let baseline = compute_baseline_playout_ms(&resolver, &active.endpoints, use_raop)
-                            .saturating_add(render_delay_ms);
+                        let baseline = compute_target_playout_ms(&resolver, &active.endpoints, use_raop, render_delay_ms);
                         let effective = calibration_latency_ms
                             .or(profile_latency_ms)
                             .unwrap_or(baseline);
@@ -1062,7 +1290,8 @@ async fn main() -> anyhow::Result<()> {
                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins,
                                 capture_enabled, &capture_device_id,
-                                &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
                         }
@@ -1077,14 +1306,91 @@ async fn main() -> anyhow::Result<()> {
                         tracing::info!("CANCEL_RECOVERY cleared pending recovery state");
                     }
                     BackendCommand::Pin(ip, pin) => {
-                        pending_pins.insert(ip, pin);
+                        pending_pins.insert(ip.clone(), pin.clone());
+                        let mut resume_endpoints: Option<Vec<FrontendEndpointSelection>> = None;
+                        if let Some(auth) = pending_auth.as_mut() {
+                            if let Some(pin_session) = auth.pending_pin_sessions.remove(&ip) {
+                                tracing::info!("Completing interactive HAP PIN pairing on live RTSP session for {ip}");
+                                match pin_session.complete_with_pin(&pin, data_dir.as_deref()).await {
+                                    Ok(conn) => {
+                                        let peer_ip = conn.ip;
+                                        auth.pre_paired_conns.insert(peer_ip, conn);
+                                        if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
+                                            resume_endpoints = Some(auth.endpoints.clone());
+                                        }
+                                    }
+                                    Err(AirPlayError::PinRejected(msg)) => {
+                                        tracing::warn!("PIN pairing rejected by {ip}: {msg}");
+                                        pending_pins.remove(&ip);
+                                        emitter.emit("Auth", "PIN_FAILED", json!({ "ip": ip }), &ip);
+                                        if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
+                                            pending_auth = None;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!("PIN pairing error for {ip}: {e}");
+                                        pending_pins.remove(&ip);
+                                        emitter.status("FAILED", &ip, Some(&e.to_string()));
+                                        if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
+                                            pending_auth = None;
+                                        }
+                                    }
+                                }
+                            } else if auth.endpoints.iter().any(|e| e.ip == ip)
+                                && auth.pending_pin_sessions.is_empty()
+                                && auth.pending_password_ips.is_empty()
+                            {
+                                resume_endpoints = Some(auth.endpoints.clone());
+                            }
+                        }
+                        if let Some(eps) = resume_endpoints {
+                            let lat_override = calibration_latency_ms.or(profile_latency_ms);
+                            while recv_event_rx.try_recv().is_ok() {}
+                            connect_endpoints(
+                                &emitter, &resolver, &mut active, &mut session_seq,
+                                eps, requested_codec, requested_sample_rate,
+                                render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
+                                &eq_state, standby_enabled, standby_timeout_mins,
+                                capture_enabled, &capture_device_id,
+                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                &mut pending_codec_confirm, &recv_event_tx,
+                            ).await;
+                            adaptive_ptp.reset(active.playout_ms);
+                        }
                     }
                     BackendCommand::Password(ip, opt_b64) => {
                         match opt_b64 {
                             Some(b64) => {
                                 if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
                                     if let Ok(pw) = String::from_utf8(raw) {
-                                        pending_passwords.insert(ip, pw);
+                                        pending_passwords.insert(ip.clone(), pw);
+                                        let mut resume_endpoints: Option<Vec<FrontendEndpointSelection>> = None;
+                                        if let Some(auth) = pending_auth.as_mut() {
+                                            if auth.pending_password_ips.remove(&ip)
+                                                && auth.pending_password_ips.is_empty()
+                                                && auth.pending_pin_sessions.is_empty()
+                                            {
+                                                resume_endpoints = Some(auth.endpoints.clone());
+                                            }
+                                        }
+                                        if let Some(eps) = resume_endpoints {
+                                            tracing::info!(
+                                                "All pending password(s) received; resuming connection for {} target(s)",
+                                                eps.len()
+                                            );
+                                            let lat_override = calibration_latency_ms.or(profile_latency_ms);
+                                            while recv_event_rx.try_recv().is_ok() {}
+                                            connect_endpoints(
+                                                &emitter, &resolver, &mut active, &mut session_seq,
+                                                eps, requested_codec, requested_sample_rate,
+                                                render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
+                                                &eq_state, standby_enabled, standby_timeout_mins,
+                                                capture_enabled, &capture_device_id,
+                                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                                &mut pending_codec_confirm, &recv_event_tx,
+                                            ).await;
+                                            adaptive_ptp.reset(active.playout_ms);
+                                        }
                                     }
                                 }
                             }
@@ -1189,11 +1495,13 @@ async fn main() -> anyhow::Result<()> {
                         preempted_session = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
-                        let endpoints = vec![FrontendEndpointSelection {
+                        let incoming = vec![FrontendEndpointSelection {
                             ip: ip_str,
                             instance_name: String::new(),
                             is_raop: false,
                         }];
+                        let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), incoming);
+                        pending_auth = None;
                         let lat_override = calibration_latency_ms.or(profile_latency_ms);
                         connect_endpoints(
                             &emitter, &resolver, &mut active, &mut session_seq,
@@ -1201,7 +1509,8 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
@@ -1209,14 +1518,17 @@ async fn main() -> anyhow::Result<()> {
                         preempted_session = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
+                        let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), vec![sel]);
+                        pending_auth = None;
                         let lat_override = calibration_latency_ms.or(profile_latency_ms);
                         connect_endpoints(
                             &emitter, &resolver, &mut active, &mut session_seq,
-                            vec![sel], requested_codec, requested_sample_rate,
+                            endpoints, requested_codec, requested_sample_rate,
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
@@ -1225,10 +1537,12 @@ async fn main() -> anyhow::Result<()> {
                         recent_takeover = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
-                        let endpoints = ips
+                        let incoming: Vec<FrontendEndpointSelection> = ips
                             .into_iter()
                             .map(|ip| FrontendEndpointSelection { ip, instance_name: String::new(), is_raop: false })
                             .collect();
+                        let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), incoming);
+                        pending_auth = None;
                         let lat_override = calibration_latency_ms.or(profile_latency_ms);
                         connect_endpoints(
                             &emitter, &resolver, &mut active, &mut session_seq,
@@ -1236,14 +1550,17 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
-                    BackendCommand::AddGroupHinted(endpoints) => {
+                    BackendCommand::AddGroupHinted(incoming) => {
                         preempted_session = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
+                        let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), incoming);
+                        pending_auth = None;
                         let lat_override = calibration_latency_ms.or(profile_latency_ms);
                         connect_endpoints(
                             &emitter, &resolver, &mut active, &mut session_seq,
@@ -1251,11 +1568,22 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &pending_passwords, &mut pending_codec_confirm, &recv_event_tx,
+                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
                     BackendCommand::Remove(ip_str) => {
+                        if let Some(auth) = pending_auth.as_mut() {
+                            auth.pending_pin_sessions.remove(&ip_str);
+                            auth.pending_password_ips.remove(&ip_str);
+                            auth.endpoints.retain(|e| e.ip != ip_str);
+                            if auth.endpoints.is_empty()
+                                || (auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty())
+                            {
+                                pending_auth = None;
+                            }
+                        }
                         if let Some(ps) = &mut preempted_session {
                             ps.endpoints.retain(|e| e.ip != ip_str);
                             if ps.endpoints.is_empty() {
@@ -1300,6 +1628,7 @@ async fn main() -> anyhow::Result<()> {
                     BackendCommand::RemoveAll => {
                         preempted_session = None;
                         recent_takeover = None;
+                        pending_auth = None;
                         let ips: Vec<IpAddr> = active.ap2_conns.keys().chain(active.raop_conns.keys()).copied().collect();
                         active.stop_all().await;
                         active.endpoints.clear();
@@ -1358,7 +1687,7 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or((0, 0, String::new()));
                         let summary = json!({
                             "schema": 1,
-                            "engine": "AirStereo2.Engine 1.1.1 (open-rust)",
+                            "engine": "AirStereo2.Engine 1.1.2 (open-rust)",
                             "session_id": active.id,
                             "active": active.is_active(),
                             "profile": active.profile,
@@ -1459,21 +1788,7 @@ async fn trigger_preemption(
         saved_endpoints.len()
     );
     // Stop capture/streamer/PTP immediately without blocking on dead TCP sockets
-    active.pcm_tx = None;
-    if let Some(mut c) = active.capture.take() {
-        c.stop();
-    }
-    if let Some(mut s) = active.streamer.take() {
-        s.stop();
-    }
-    active.ap2_conns.clear();
-    active.raop_conns.clear();
-    if let Some(p) = active.ptp.take() {
-        p.stop();
-    }
-    if let Some(n) = active.ntp.take() {
-        n.stop();
-    }
+    active.stop_all_local();
     active.endpoints.clear();
 
     if auto_recovery && takeover_num >= 3 {
@@ -1522,9 +1837,93 @@ async fn trigger_preemption(
     })
 }
 
+async fn handle_ap2_disconnect(
+    emitter: &EventEmitter,
+    active: &mut ActiveSession,
+    recent_takeover: &mut Option<(Instant, u32)>,
+    ip: IpAddr,
+    auto_recovery: bool,
+    source: &str,
+) -> Option<PreemptedSession> {
+    let port = active
+        .ap2_conns
+        .get(&ip)
+        .map(|c| c.device.airplay_port)
+        .unwrap_or(7000);
+    // Probe reachability before claiming external takeover:
+    // If GET /info fails (network unreachable / timeout), it is a LAN/Wi-Fi disconnect, NOT a takeover.
+    match probe_receiver_info(ip, port).await {
+        Ok((model, external_active)) => {
+            tracing::warn!(
+                "Disconnect reachability probe OK for {ip}:{port} (source={source}, model={model}, external_active={external_active}); treating as external takeover"
+            );
+            let next_takeover = next_takeover_count(recent_takeover);
+            trigger_preemption(emitter, active, ip, auto_recovery, next_takeover).await
+        }
+        Err(probe_err) => {
+            tracing::warn!(
+                "Disconnect reachability probe FAILED for {ip}:{port} (source={source}): {probe_err}; treating as network disconnect (NOT takeover)"
+            );
+            let saved_endpoints = active.endpoints.clone();
+            // Network is already confirmed unreachable; stop local pipelines immediately
+            // without waiting for serial RTSP TEARDOWN timeouts on dead sockets.
+            active.stop_all_local();
+            active.endpoints.clear();
+            let reason = format!("TCP probe failed: device unreachable on network ({probe_err})");
+            for ep in &saved_endpoints {
+                emitter.status("FAILED", &ep.ip, Some(&reason));
+            }
+            None
+        }
+    }
+}
+
+struct PendingAuthState {
+    endpoints: Vec<FrontendEndpointSelection>,
+    pending_password_ips: HashSet<String>,
+    pending_pin_sessions: HashMap<String, PendingPinSession>,
+    pre_paired_conns: HashMap<IpAddr, AirPlay2Connection>,
+}
+
+/// Merge newly added endpoint(s) with currently active (or auth-pending) endpoints, deduplicating by IP
+/// so adding a second independent speaker via `ADD` / `ADD_HINTED` plays all selected speakers in sync
+/// instead of tearing down the first speaker.
+fn merge_session_endpoints(
+    active_endpoints: &[FrontendEndpointSelection],
+    pending_auth: Option<&PendingAuthState>,
+    incoming: Vec<FrontendEndpointSelection>,
+) -> Vec<FrontendEndpointSelection> {
+    let mut merged: Vec<FrontendEndpointSelection> = Vec::new();
+    let mut upsert = |sel: FrontendEndpointSelection| {
+        if let Some(slot) = merged.iter_mut().find(|e| e.ip.eq_ignore_ascii_case(&sel.ip)) {
+            if !sel.instance_name.is_empty() || slot.instance_name.is_empty() {
+                *slot = sel;
+            }
+        } else {
+            merged.push(sel);
+        }
+    };
+    for ep in active_endpoints {
+        upsert(ep.clone());
+    }
+    if let Some(auth) = pending_auth {
+        for ep in &auth.endpoints {
+            upsert(ep.clone());
+        }
+    }
+    for ep in incoming {
+        upsert(ep);
+    }
+    merged
+}
+
 fn is_transient_takeover_error(err: &AirPlayError) -> bool {
     match err {
-        AirPlayError::AuthRequired(_) | AirPlayError::CodecUnsupported(_) => false,
+        AirPlayError::AuthRequired(_)
+        | AirPlayError::PinRejected(_)
+        | AirPlayError::PasswordRejected(_)
+        | AirPlayError::AuthBackoff(_)
+        | AirPlayError::CodecUnsupported(_) => false,
         AirPlayError::Io(_) | AirPlayError::Timeout(_) => true,
         AirPlayError::Rtsp { status, .. } => matches!(status, 0 | 408 | 453 | 500 | 503),
         other => {
@@ -1549,6 +1948,13 @@ fn random_uuid_v4_upper() -> String {
     )
 }
 
+enum Ap2JoinOutcome {
+    Connected(AirPlay2Connection, airplay_client::AirPlay2SetupResult, SampleRate),
+    NeedPassword { rejected: bool },
+    NeedPin(PendingPinSession),
+    Failed(AirPlayError),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_endpoints(
     emitter: &EventEmitter,
@@ -1567,8 +1973,10 @@ async fn connect_endpoints(
     standby_timeout_mins: u32,
     capture_enabled: bool,
     capture_device_id: &Option<String>,
-    pins: &HashMap<String, String>,
-    passwords: &HashMap<String, String>,
+    _pins: &HashMap<String, String>,
+    passwords: &mut HashMap<String, String>,
+    pending_auth: &mut Option<PendingAuthState>,
+    data_dir: &Option<PathBuf>,
     pending_codec_confirm: &mut Option<Vec<FrontendEndpointSelection>>,
     recv_event_tx: &tokio::sync::mpsc::UnboundedSender<ReceiverEvent>,
 ) {
@@ -1620,8 +2028,7 @@ async fn connect_endpoints(
     let use_raop = resolved.iter().all(|(sel, _, desc)| sel.is_raop && !desc.supports_airplay2());
     // Exact decompiled baseline playout lead (`session/latency.c 0x1404c5d50`):
     // baseline(Group=120ms, Solo HomePod=50ms, Solo Apple TV=80ms, AirPort Express 2=60ms, RAOP=220ms) + render_delay_ms.
-    let baseline_ms = compute_baseline_playout_ms(resolver, &endpoints, use_raop)
-        .saturating_add(render_delay_ms);
+    let baseline_ms = compute_target_playout_ms(resolver, &endpoints, use_raop, render_delay_ms);
     let latency_ms = latency_override_ms.unwrap_or(baseline_ms);
     active.playout_ms = latency_ms;
     tracing::info!(
@@ -1746,15 +2153,20 @@ async fn connect_endpoints(
             emitter.status("CONNECTING", &sel.ip, None);
         }
 
+        // Take any already-paired connections (e.g. just completed PIN Pair-Setup + Pair-Verify)
+        let mut pre_paired = pending_auth
+            .take()
+            .map(|a| a.pre_paired_conns)
+            .unwrap_or_default();
+
         // Connect all stereo-pair / group members concurrently with automatic transient takeover retry
         // (up to 3 attempts) using exact decompiled RTSP protocol window (`latency.c 0x14049ae00`).
         let user_lat_ms = render_delay_ms;
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, (sel, ip, desc)) in resolved.iter().cloned().enumerate() {
-            let cred = pins
-                .get(&sel.ip)
-                .cloned()
-                .or_else(|| passwords.get(&sel.ip).cloned());
+            let pw = passwords.get(&sel.ip).cloned();
+            let pre_conn = pre_paired.remove(&ip);
+            let data_dir_c = data_dir.clone();
             let peer_ips_c = peer_ips.clone();
             let group_uuid_c = group_uuid.clone();
             let recv_event_tx_c = recv_event_tx.clone();
@@ -1763,6 +2175,7 @@ async fn connect_endpoints(
                 let mut cur_sr = actual_sr;
                 let mut cur_fmt = format;
                 let mut last_err: Option<AirPlayError> = None;
+                let mut pre_conn_opt = pre_conn;
 
                 for attempt in 1..=3u32 {
                     let (lat_min_s, lat_max_s) = compute_protocol_window_samples(
@@ -1772,70 +2185,94 @@ async fn connect_endpoints(
                         user_lat_ms,
                         calibration_session_max_ms,
                     );
-                    let attempt_res = async {
-                        let mut conn = AirPlay2Connection::connect_and_pair(
+                    let mut conn = if let Some(existing) = pre_conn_opt.take() {
+                        existing
+                    } else {
+                        match AirPlay2Connection::begin_connect_and_pair(
                             desc.clone(),
                             ip,
-                            cred.as_deref(),
+                            pw.as_deref(),
+                            data_dir_c.as_deref(),
                         )
-                        .await?;
-                        let mut setup_res = conn
+                        .await
+                        {
+                            Ok(ConnectOutcome::Connected(c)) => c,
+                            Ok(ConnectOutcome::NeedPassword { rejected }) => {
+                                return (sel, ip, Ap2JoinOutcome::NeedPassword { rejected });
+                            }
+                            Ok(ConnectOutcome::NeedPin(pin_sess)) => {
+                                return (sel, ip, Ap2JoinOutcome::NeedPin(pin_sess));
+                            }
+                            Err(e) => {
+                                if attempt < 3 && is_transient_takeover_error(&e) {
+                                    tracing::warn!(
+                                        "Transient connect error for {} (attempt {}/3): {e}; retrying...",
+                                        sel.ip,
+                                        attempt
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(450 * attempt as u64)).await;
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                                return (sel, ip, Ap2JoinOutcome::Failed(e));
+                            }
+                        }
+                    };
+
+                    let mut setup_res = conn
+                        .setup_realtime_ptp(
+                            cur_fmt,
+                            clock_id,
+                            &group_uuid_c,
+                            &peer_ips_c,
+                            local_control_port,
+                            lat_min_s,
+                            lat_max_s,
+                            start_seq,
+                            start_rtptime,
+                            target_id,
+                            Some(recv_event_tx_c.clone()),
+                        )
+                        .await;
+                    if matches!(setup_res, Err(AirPlayError::CodecUnsupported(_)))
+                        && cur_sr == SampleRate::Hz48000
+                    {
+                        tracing::warn!(
+                            "Receiver {} rejected 48 kHz; falling back to 44.1 kHz",
+                            sel.ip
+                        );
+                        cur_sr = SampleRate::Hz44100;
+                        cur_fmt = AudioFormat::new(actual_codec, cur_sr);
+                        let (fb_min, fb_max) = compute_protocol_window_samples(
+                            &desc.model,
+                            cur_fmt.codec,
+                            cur_sr,
+                            user_lat_ms,
+                            calibration_session_max_ms,
+                        );
+                        setup_res = conn
                             .setup_realtime_ptp(
                                 cur_fmt,
                                 clock_id,
                                 &group_uuid_c,
                                 &peer_ips_c,
                                 local_control_port,
-                                lat_min_s,
-                                lat_max_s,
+                                fb_min,
+                                fb_max,
                                 start_seq,
                                 start_rtptime,
                                 target_id,
                                 Some(recv_event_tx_c.clone()),
                             )
                             .await;
-                        if matches!(setup_res, Err(AirPlayError::CodecUnsupported(_)))
-                            && cur_sr == SampleRate::Hz48000
-                        {
-                            tracing::warn!(
-                                "Receiver {} rejected 48 kHz; falling back to 44.1 kHz",
-                                sel.ip
-                            );
-                            cur_sr = SampleRate::Hz44100;
-                            cur_fmt = AudioFormat::new(actual_codec, cur_sr);
-                            let (fb_min, fb_max) = compute_protocol_window_samples(
-                                &desc.model,
-                                cur_fmt.codec,
-                                cur_sr,
-                                user_lat_ms,
-                                calibration_session_max_ms,
-                            );
-                            setup_res = conn
-                                .setup_realtime_ptp(
-                                    cur_fmt,
-                                    clock_id,
-                                    &group_uuid_c,
-                                    &peer_ips_c,
-                                    local_control_port,
-                                    fb_min,
-                                    fb_max,
-                                    start_seq,
-                                    start_rtptime,
-                                    target_id,
-                                    Some(recv_event_tx_c.clone()),
-                                )
-                                .await;
-                        }
-                        setup_res.map(|res| (conn, res, cur_sr))
                     }
-                    .await;
 
-                    match attempt_res {
-                        Ok(ok) => return (sel, ip, Ok(ok)),
+                    match setup_res {
+                        Ok(res) => return (sel, ip, Ap2JoinOutcome::Connected(conn, res, cur_sr)),
                         Err(e) => {
                             if attempt < 3 && is_transient_takeover_error(&e) {
                                 tracing::warn!(
-                                    "Transient connect/takeover error for {} (attempt {}/3): {e}; retrying...",
+                                    "Transient setup/takeover error for {} (attempt {}/3): {e}; retrying...",
                                     sel.ip,
                                     attempt
                                 );
@@ -1843,23 +2280,27 @@ async fn connect_endpoints(
                                 last_err = Some(e);
                                 continue;
                             }
-                            return (sel, ip, Err(e));
+                            return (sel, ip, Ap2JoinOutcome::Failed(e));
                         }
                     }
                 }
                 (
                     sel,
                     ip,
-                    Err(last_err.unwrap_or_else(|| AirPlayError::Timeout("Takeover retries exhausted".into()))),
+                    Ap2JoinOutcome::Failed(
+                        last_err.unwrap_or_else(|| AirPlayError::Timeout("Takeover retries exhausted".into())),
+                    ),
                 )
             });
         }
 
         let mut connected_endpoints = Vec::new();
+        let mut need_pw_ips: HashSet<String> = HashSet::new();
+        let mut need_pin_sessions: HashMap<String, PendingPinSession> = HashMap::new();
         while let Some(joined) = join_set.join_next().await {
             let Ok((sel, ip, outcome)) = joined else { continue };
             match outcome {
-                Ok((conn, res, negotiated_sr)) => {
+                Ap2JoinOutcome::Connected(conn, res, negotiated_sr) => {
                     if negotiated_sr != actual_sr {
                         actual_sr = negotiated_sr;
                         format = AudioFormat::new(actual_codec, actual_sr);
@@ -1871,14 +2312,42 @@ async fn connect_endpoints(
                     emitter.status("CONNECTED", &sel.ip, None);
                     emitter.codec_endpoint_active(&sel.ip, actual_codec.as_str());
                 }
-                Err(AirPlayError::AuthRequired(kind)) => {
-                    tracing::warn!("AirPlay2 AuthRequired ({kind}) for {}", sel.ip);
-                    let evt_kind = if kind == "PASSWORD" { "PASSWORD_REQUIRED" } else { "PIN_REQUIRED" };
+                Ap2JoinOutcome::NeedPassword { rejected } => {
+                    tracing::warn!(
+                        "AirPlay2 {} for {}",
+                        if rejected { "PASSWORD_FAILED" } else { "PASSWORD_REQUIRED" },
+                        sel.ip
+                    );
+                    if rejected {
+                        passwords.remove(&sel.ip);
+                    }
+                    need_pw_ips.insert(sel.ip.clone());
+                    let evt_kind = if rejected { "PASSWORD_FAILED" } else { "PASSWORD_REQUIRED" };
                     emitter.emit("Auth", evt_kind, json!({ "ip": sel.ip }), &sel.ip);
                 }
-                Err(e) => {
+                Ap2JoinOutcome::NeedPin(pin_sess) => {
+                    tracing::warn!("AirPlay2 PIN_REQUIRED for {} (live RTSP session parked)", sel.ip);
+                    need_pin_sessions.insert(sel.ip.clone(), pin_sess);
+                    emitter.emit("Auth", "PIN_REQUIRED", json!({ "ip": sel.ip }), &sel.ip);
+                }
+                Ap2JoinOutcome::Failed(e) => {
                     tracing::error!("AirPlay2 connect/setup failed for {}: {e}", sel.ip);
                     emitter.status("FAILED", &sel.ip, Some(&e.to_string()));
+                }
+            }
+        }
+        if !need_pw_ips.is_empty() || !need_pin_sessions.is_empty() {
+            // Preserve the target endpoint list & live PIN sessions so receiving PASSWORD / PIN resumes cleanly.
+            *pending_auth = Some(PendingAuthState {
+                endpoints: resolved.iter().map(|(sel, _, _)| sel.clone()).collect(),
+                pending_password_ips: need_pw_ips,
+                pending_pin_sessions: need_pin_sessions,
+                pre_paired_conns: HashMap::new(),
+            });
+            // If all targets are waiting on auth, stop PTP cleanly until auth completes.
+            if connected_endpoints.is_empty() {
+                if let Some(p) = active.ptp.take() {
+                    p.stop();
                 }
             }
         }

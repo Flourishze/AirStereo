@@ -1946,6 +1946,35 @@ public class AirPlayStreamer : IDisposable
 		}
 	}
 
+	public bool HasCachedAccessPasswords
+	{
+		get
+		{
+			lock (_commandLock)
+			{
+				return _accessPasswords.Count > 0;
+			}
+		}
+	}
+
+	public int ClearAllAccessPasswords()
+	{
+		string[] ips;
+		lock (_commandLock)
+		{
+			ips = _accessPasswords.Keys.ToArray();
+			_accessPasswords.Clear();
+		}
+		if (IsConnected)
+		{
+			foreach (string ip in ips)
+			{
+				WriteCommand(BuildAccessPasswordCommand(ip, null));
+			}
+		}
+		return ips.Length;
+	}
+
 	public void ClearAccessPassword(string ip)
 	{
 		if (TryNormalizeIp(ip, out string normalized))

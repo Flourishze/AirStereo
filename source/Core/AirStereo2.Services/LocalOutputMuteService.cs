@@ -11,7 +11,7 @@ namespace AirStereo2.Services;
 
 public sealed class LocalOutputMuteService : IDisposable, IMMNotificationClient
 {
-	private static readonly string LeasePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data", "local_mute.status");
+	private static readonly string LeasePath = Path.Combine(AppDataLocation.AppDataDirectory, "local_mute.status");
 
 	private readonly LocalOutputMuteState _state = new LocalOutputMuteState();
 

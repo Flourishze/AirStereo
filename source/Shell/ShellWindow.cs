@@ -310,15 +310,18 @@ internal sealed class ShellWindow : Window
             default: return;
         }
         var panel = new StackPanel { Spacing = 12, MinWidth = 280 };
+        bool hasInputField = false;
         foreach (var field in message.List("fields")) {
             string key = ((int)field.Number("id")).ToString();
             switch (field.Text("type")) {
                 case "text": panel.Children.Add(ShellView.Text(field.Text("text"))); break;
                 case "input":
+                    hasInputField = true;
                     var input = new TextBox { Text = field.Text("text"), MaxLength = (int)field.Number("maxLength"), AcceptsReturn = field.Flag("multiline"), TextWrapping = TextWrapping.Wrap };
                     input.TextChanged += async (_, _) => await client.Send("dialogInput", name: key, value: input.Text, index: id);
                     panel.Children.Add(input); break;
                 case "password":
+                    hasInputField = true;
                     var password = new PasswordBox { MaxLength = (int)field.Number("maxLength", 256) };
                     password.PasswordChanged += async (_, _) => await client.Send("dialogInput", name: key, value: password.Password, index: id);
                     panel.Children.Add(password); break;
@@ -329,31 +332,37 @@ internal sealed class ShellWindow : Window
             }
         }
         try {
+            if (settings == null) Open(); else settings.Activate();
+            var root = settings?.RootForDialogs.XamlRoot ?? view.XamlRoot;
             var dialog = new ContentDialog { Title = message.Text("title"), Content = new ScrollViewer { Content = panel, MaxHeight = 430 },
                 PrimaryButtonText = message.Text("primary"), SecondaryButtonText = message.Text("secondary"), CloseButtonText = message.Text("close", WinUiLanguage.T("关闭")),
-                IsPrimaryButtonEnabled = message.Flag("primaryEnabled"), XamlRoot = settings?.RootForDialogs.XamlRoot ?? view.XamlRoot };
+                DefaultButton = hasInputField ? ContentDialogButton.Primary : ContentDialogButton.None,
+                IsPrimaryButtonEnabled = message.Flag("primaryEnabled"), XamlRoot = root };
             activeDialog = dialog; activeDialogId = id;
-            if (settings == null) Open(); else settings.Activate();
             var result = await UiDialogs.Show(dialog);
             await client.Send("dialogResult", value: result == ContentDialogResult.Primary ? "Primary" : result == ContentDialogResult.Secondary ? "Secondary" : "None", index: id);
         } catch (Exception ex) { UiPreferences.Record(ex.ToString()); await client.Send("dialogResult", value: "None", index: id); }
-        finally { activeDialog = null; }
+        finally { activeDialog = null; CheckPinRequests(); }
     }
 
     async void CheckPinRequests() {
+        if (quitting) return;
         var devices = client.Snapshot.List("devices");
         promptedPins.RemoveWhere(id => !devices.Any(d => d.Text("id") == id && d.Flag("IsPinRequested")));
-        if (pinShowing) return;
+        if (pinShowing || activeDialog != null) return;
         var target = devices.FirstOrDefault(d => d.Flag("IsPinRequested") && !promptedPins.Contains(d.Text("id")));
         if (target.ValueKind != System.Text.Json.JsonValueKind.Object) return;
         string id = target.Text("id"); promptedPins.Add(id); pinShowing = true;
         try {
-            var input = new TextBox { Header = WinUiLanguage.T("音响屏幕上的配对码"), MaxLength = 12 };
             Open();
-            var dialog = new ContentDialog { Title = target.Text("Name"), Content = input, PrimaryButtonText = WinUiLanguage.T("确认配对"), CloseButtonText = WinUiLanguage.T("取消"), XamlRoot = view.XamlRoot };
+            var input = new TextBox { Header = WinUiLanguage.T("音响屏幕上的配对码"), PlaceholderText = "1234", MaxLength = 12 };
+            var dialog = new ContentDialog { Title = target.Text("Name"), Content = input, PrimaryButtonText = WinUiLanguage.T("确认配对"), CloseButtonText = WinUiLanguage.T("取消"), DefaultButton = ContentDialogButton.Primary, XamlRoot = view.XamlRoot };
             if (await UiDialogs.Show(dialog) == ContentDialogResult.Primary) {
                 await client.Set("PinCode", input.Text, id); await client.Command("SubmitPinCommand", id);
             } else await client.Command("CancelPinCommand", id);
+        } catch (Exception ex) {
+            UiPreferences.Record(ex.ToString());
+            promptedPins.Remove(id);
         } finally { pinShowing = false; }
     }
 

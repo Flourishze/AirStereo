@@ -1,8 +1,8 @@
 # AirStereo2
 
-[English](README.en.md) · [下载 1.1.1](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.1)
+[English](README.en.md) · [下载 1.1.2](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.2)
 
-**将 Windows 电脑正在播放的声音，通过局域网无线发送到兼容 AirPlay / AirPlay 2 的音响。** 当前版本：**1.1.1**（AirStereo2）。
+**将 Windows 电脑正在播放的声音，通过局域网无线发送到兼容 AirPlay / AirPlay 2 的音响。** 当前版本：**1.1.2**（AirStereo2）。
 
 AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游戏与日常应用声音。通过右下角系统托盘选择音响即可开始投送，无需导入音频文件，也不依赖蓝牙。
 
@@ -10,7 +10,7 @@ AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游
 
 | 功能 | 说明 |
 | --- | --- |
-| AirPlay 1 / AirPlay 2 支持 | 自动扫描与手动刷新局域网内兼容 AirPlay / AirPlay 2 的音响；支持按需切换 `自动推荐`、`AirPlay 1 · 兼容模式`、`AirPlay 2 · 原生模式` |
+| AirPlay 1 / AirPlay 2 支持 | 自动扫描与手动刷新局域网内兼容 AirPlay / AirPlay 2 的音响；支持按需切换 `自动推荐`、`AirPlay 1 · 兼容模式`、`AirPlay 2 · 原生模式`，支持 Apple TV 屏幕 PIN 配对与 HomePod 访问密码认证（DPAPI 加密保存） |
 | 单设备与多音响同步 | 支持单只音响完整立体声输出、多只音响同步播放，以及 Apple 原生立体声对（如 HomePod / HomePod mini 立体声对），支持 BMCA PTP 时钟协商与自适应缓冲调节 |
 | 无损编码与双采样率 | 默认采用 `ALAC · 无损` 并支持 `PCM · 兼容模式`；支持 `44.1 kHz · 标准兼容` 与 `48 kHz · 视频直通` 输出采样率 |
 | 手动 / 实时音量控制 | 默认拖动后点击右侧 ✓ 应用；开启实时音量调整后拖动即时同步 |
@@ -36,7 +36,7 @@ AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游
 
 ## 安装
 
-- **MSI 独立安装版**：[AirStereo2-1.1.1-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.1/AirStereo2-1.1.1-x64.msi)（约 51.3 MB）
+- **MSI 独立安装版**：[AirStereo2-1.1.2-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.2/AirStereo2-1.1.2-x64.msi)（约 67.6 MB）
   - 简体中文安装向导，内置 MIT 许可协议说明，支持自定义安装目录；
   - 自动检测本机已安装的旧版本并提示覆盖更新，自动记住上次安装目录并优雅关闭运行中的实例；
   - 安装完成页支持直接勾选“立即启动 AirStereo2”。
@@ -66,6 +66,6 @@ ALAC 与 PCM 在相同采样率下保留完全相同的无损音频样本；ALAC
 
 ## 文档与许可
 
-[1.1.1 更新说明](docs/releases/v1.1.1.md) · [CHANGELOG](CHANGELOG.md) · [MIT 许可证](LICENSE)
+[1.1.2 更新说明](docs/releases/v1.1.2.md) · [CHANGELOG](CHANGELOG.md) · [MIT 许可证](LICENSE)
 
 项目采用 [MIT 许可证](LICENSE) 开源发布。AirStereo2 是独立项目，与 Apple 无关联；AirPlay、HomePod 等商标均归其各自所有者所有。

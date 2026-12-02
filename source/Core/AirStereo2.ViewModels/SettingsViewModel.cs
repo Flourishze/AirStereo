@@ -2346,7 +2346,7 @@ public class SettingsViewModel : ObservableObject, IRecipient<EqDeviceMemoryAppl
 	{
 		LocalizationManager loc = LocalizationManager.Instance;
 		AppDialogService dialogs = AppDialogService.Instance;
-		string text = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+		string text = AppDataLocation.AppDataDirectory;
 		int deleted = 0;
 		List<string> errors = new List<string>();
 		try
@@ -2357,19 +2357,46 @@ public class SettingsViewModel : ObservableObject, IRecipient<EqDeviceMemoryAppl
 				return;
 			}
 			string confPath = Path.Combine(text, "pyatv.conf");
+			string pairingsJsonPath = Path.Combine(text, "pairings.json");
 			string[] identityPaths = Directory.EnumerateFiles(text, ".airplay_sender_identity_*.json").ToArray();
-			if (!File.Exists(confPath) && identityPaths.Length == 0)
+			bool hasSavedPasswords = SettingsManager.ReadConfig((AppConfig c) => c.AccessPasswords != null && c.AccessPasswords.Count > 0);
+			bool hasCachedPasswords = AirPlayStreamer.Instance.HasCachedAccessPasswords;
+			if (!File.Exists(confPath) && !File.Exists(pairingsJsonPath) && identityPaths.Length == 0 && !hasSavedPasswords && !hasCachedPasswords)
 			{
-				await dialogs.ShowInfoAsync(loc.GetString("Dialog_Info", "Info"), loc.GetString("Pairings_NoneFound", "No paired devices found.")).ConfigureAwait(continueOnCapturedContext: true);
+				await dialogs.ShowInfoAsync(loc.GetString("Dialog_Info", "Info"), loc.GetString("Pairings_NoneFound", "No saved pairings or passwords found.")).ConfigureAwait(continueOnCapturedContext: true);
 				return;
 			}
-			if (!(await dialogs.ConfirmAsync(loc.GetString("Pairings_ClearTitle", "Clear Paired Devices"), loc.GetString("Pairings_ClearConfirm", "This will disconnect active AirPlay sessions and delete all saved PIN pairings from this computer. Continue?"), loc.GetString("Pairings_ClearButton", "Clear Pairings"), loc.GetString("Dialog_Cancel", "Cancel"), isDestructive: true).ConfigureAwait(continueOnCapturedContext: true)))
+			if (!(await dialogs.ConfirmAsync(loc.GetString("Pairings_ClearTitle", "Clear Saved Pairings & Passwords"), loc.GetString("Pairings_ClearConfirm", "This will disconnect active AirPlay sessions and delete all saved PIN pairings and remembered passwords from this computer. Continue?"), loc.GetString("Pairings_ClearButton", "Clear Pairings"), loc.GetString("Dialog_Cancel", "Cancel"), isDestructive: true).ConfigureAwait(continueOnCapturedContext: true)))
 			{
 				return;
 			}
 			if (AirPlayStreamer.IsInstanceRunning)
 			{
 				AirPlayStreamer.Instance.RemoveAllDevices();
+			}
+			if (AirPlayStreamer.Instance.ClearAllAccessPasswords() > 0)
+			{
+				deleted++;
+			}
+			if (File.Exists(pairingsJsonPath))
+			{
+				try
+				{
+					File.Delete(pairingsJsonPath);
+					deleted++;
+				}
+				catch (Exception ex)
+				{
+					errors.Add(ex.Message);
+				}
+			}
+			if (hasSavedPasswords)
+			{
+				SettingsManager.UpdateConfig(delegate(AppConfig cfg)
+				{
+					cfg.AccessPasswords?.Clear();
+				});
+				deleted++;
 			}
 			if (File.Exists(confPath))
 			{

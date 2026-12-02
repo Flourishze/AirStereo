@@ -23,6 +23,12 @@ impl PairSetupClient {
         Self::new_with_pin("3939", true, b"AirStereo2-Client".to_vec())
     }
 
+    /// Transient HAP Pair-Setup (`flags=0x10`) using a user-supplied AirPlay access password
+    /// (used by HomePod / AirPlay 2 receivers when "Require Password" is enabled in the Home app).
+    pub fn new_transient_with_secret(secret: &str) -> Result<Self> {
+        Self::new_with_pin(secret, true, b"AirStereo2-Client".to_vec())
+    }
+
     pub fn new_with_pin(pin: &str, transient: bool, client_id: Vec<u8>) -> Result<Self> {
         let mut rng = rand::thread_rng();
         let signing_key = SigningKey::generate(&mut rng);
@@ -46,10 +52,20 @@ impl PairSetupClient {
         tlv.encode()
     }
 
+    /// Inspect a HAP TLV8 response body for `kTLVType_Error` (`0x07`).
+    pub fn tlv_error_code(bytes: &[u8]) -> Option<u8> {
+        Tlv8::decode(bytes).ok()?.get_u8(tag::ERROR)
+    }
+
     /// Process M2 response and return M3 request body (TLV8).
     pub fn process_m2_build_m3(&mut self, m2_bytes: &[u8]) -> Result<Vec<u8>> {
         let tlv = Tlv8::decode(m2_bytes)?;
         if let Some(err) = tlv.get_u8(tag::ERROR) {
+            if err == 0x03 {
+                return Err(AirPlayError::AuthBackoff(format!(
+                    "Pair-Setup M2 backoff (error 0x{err:02X})"
+                )));
+            }
             return Err(AirPlayError::AuthFailed(format!(
                 "Pair-Setup M2 error code 0x{err:02X}"
             )));
@@ -76,6 +92,11 @@ impl PairSetupClient {
     pub fn process_m4_transient(&self, m4_bytes: &[u8]) -> Result<HapSessionKeys> {
         let tlv = Tlv8::decode(m4_bytes)?;
         if let Some(err) = tlv.get_u8(tag::ERROR) {
+            if err == 0x03 {
+                return Err(AirPlayError::AuthBackoff(format!(
+                    "Pair-Setup M4 backoff (error 0x{err:02X})"
+                )));
+            }
             return Err(AirPlayError::AuthFailed(format!(
                 "Pair-Setup M4 error code 0x{err:02X}"
             )));

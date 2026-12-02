@@ -26,7 +26,7 @@ internal readonly record struct UpdateDownloadProgress(
 
 internal static class InAppUpdater
 {
-    internal const string CurrentAppVersion = "1.1.1";
+    internal const string CurrentAppVersion = "1.1.2";
     internal const string RepoHomeUrl = "https://github.com/Flourishze/AirStereo";
     internal const string IssuesUrl = "https://github.com/Flourishze/AirStereo/issues";
     internal const string ReleasesPageUrl = "https://github.com/Flourishze/AirStereo/releases";

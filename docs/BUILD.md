@@ -24,7 +24,7 @@ Output is staged to `dist/release/`.
 ## Build MSI Installer
 
 ```powershell
-pwsh -NoProfile -File .\tools\Build-Msi.ps1 -PayloadDirectory 'dist\release' -OutputDirectory 'dist' -Version '1.1.1' -SkipShellRepublish
+pwsh -NoProfile -File .\tools\Build-Msi.ps1 -PayloadDirectory 'dist\release' -OutputDirectory 'dist' -Version '1.1.2' -SkipShellRepublish
 ```
 
 ## Run Unit Tests
