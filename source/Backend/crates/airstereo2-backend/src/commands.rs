@@ -39,9 +39,33 @@ pub enum BackendCommand {
     DiagSummary,
     Pin(String, String),
     Password(String, Option<String>),
-    NowPlaying { title: String, artist: String, album: String },
+    NowPlaying,
     Quit,
     Unknown(String),
+}
+
+fn normalize_volume_percent(percent: f32) -> Option<f32> {
+    percent.is_finite().then(|| (percent / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_hinted_volume(payload: &str) -> Option<BackendCommand> {
+    let payload = payload.trim();
+    let (endpoint, percent) = if payload.starts_with('[') {
+        serde_json::from_str::<(FrontendEndpointSelection, f32)>(payload).ok()?
+    } else {
+        // Also accept the legacy `<json> <percent>` and `<percent> <json>` forms.
+        let (json, percent) = if payload.starts_with('{') {
+            payload.rsplit_once(char::is_whitespace)?
+        } else {
+            let (percent, json) = payload.split_once(char::is_whitespace)?;
+            (json, percent)
+        };
+        (serde_json::from_str(json).ok()?, percent.parse().ok()?)
+    };
+    Some(BackendCommand::VolumeHinted(
+        endpoint,
+        normalize_volume_percent(percent)?,
+    ))
 }
 
 pub fn parse_command(raw: &str) -> BackendCommand {
@@ -109,21 +133,8 @@ pub fn parse_command(raw: &str) -> BackendCommand {
         return BackendCommand::Remove(rest.trim().to_string());
     }
     if let Some(rest) = line.strip_prefix("VOL_HINTED ") {
-        // Format: VOL_HINTED <volume> <json> or <json> <volume>
-        if let Some(idx) = rest.find('{') {
-            let before = rest[..idx].trim();
-            if let Some(end) = rest.rfind('}') {
-                let json_part = &rest[idx..=end];
-                let after = rest[end + 1..].trim();
-                let vol_str = if !before.is_empty() { before } else { after };
-                if let (Ok(sel), Ok(vol)) = (
-                    serde_json::from_str::<FrontendEndpointSelection>(json_part),
-                    vol_str.parse::<f32>(),
-                ) {
-                    let norm = if vol > 1.0 { (vol / 100.0).clamp(0.0, 1.0) } else { vol.clamp(0.0, 1.0) };
-                    return BackendCommand::VolumeHinted(sel, norm);
-                }
-            }
+        if let Some(command) = parse_hinted_volume(rest) {
+            return command;
         }
     }
     if let Some(rest) = line.strip_prefix("CODEC_CONFIRM ") {
@@ -181,18 +192,8 @@ pub fn parse_command(raw: &str) -> BackendCommand {
             return BackendCommand::Password(ip.to_string(), pw);
         }
     }
-    if let Some(rest) = line.strip_prefix("NOW_PLAYING ") {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
-            let title = v.get("title").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let artist = v.get("artist").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let album = v.get("album").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            return BackendCommand::NowPlaying { title, artist, album };
-        }
-        return BackendCommand::NowPlaying {
-            title: rest.trim().to_string(),
-            artist: String::new(),
-            album: String::new(),
-        };
+    if line.split_whitespace().next() == Some("NOW_PLAYING") {
+        return BackendCommand::NowPlaying;
     }
     if let Some(rest) = line.strip_prefix("SAMPLE_RATE ") {
         if let Ok(hz) = rest.trim().parse::<u32>() {
@@ -250,16 +251,17 @@ pub fn parse_command(raw: &str) -> BackendCommand {
     if let Some(rest) = line.strip_prefix("VOL ") {
         let mut parts = rest.split_whitespace();
         if let (Some(ip), Some(v)) = (parts.next(), parts.next()) {
-            if let Ok(vol) = v.parse::<f32>() {
-                let norm = if vol > 1.0 { (vol / 100.0).clamp(0.0, 1.0) } else { vol.clamp(0.0, 1.0) };
-                return BackendCommand::Volume(ip.to_string(), norm);
+            if let Some(volume) = v.parse().ok().and_then(normalize_volume_percent) {
+                return BackendCommand::Volume(ip.to_string(), volume);
             }
         }
     }
     if let Some(rest) = line.strip_prefix("PIN ") {
         let mut parts = rest.split_whitespace();
         if let (Some(ip), Some(pin)) = (parts.next(), parts.next()) {
-            return BackendCommand::Pin(ip.to_string(), pin.to_string());
+            if (4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none() {
+                return BackendCommand::Pin(ip.to_string(), pin.to_string());
+            }
         }
     }
     BackendCommand::Unknown(line.to_string())
@@ -269,11 +271,64 @@ pub fn parse_command(raw: &str) -> BackendCommand {
 mod tests {
     use super::*;
 
+    const IP: &str = "192.168.10.234";
+    const ENDPOINT: &str = r#"{"Ip":"192.168.10.234","InstanceName":"Living Room {RAOP}","IsRaop":true}"#;
+
     #[test]
     fn parses_sample_rate_and_commands() {
         assert!(matches!(parse_command("SAMPLE_RATE 48000"), BackendCommand::SampleRate(SampleRate::Hz48000)));
         assert!(matches!(parse_command("SAMPLE_RATE 44100"), BackendCommand::SampleRate(SampleRate::Hz44100)));
         assert!(matches!(parse_command("IPC_FORMAT JSON 3"), BackendCommand::IpcFormatJson3));
         assert!(matches!(parse_command("LATENCY 250"), BackendCommand::Latency(250)));
+    }
+
+    #[test]
+    fn parses_and_clamps_volume_percentages() {
+        for (percent, expected) in [
+            (-1, 0.0),
+            (0, 0.0),
+            (1, 0.01),
+            (2, 0.02),
+            (15, 0.15),
+            (50, 0.5),
+            (100, 1.0),
+            (101, 1.0),
+        ] {
+            let command = format!("VOL {IP} {percent}");
+            assert!(
+                matches!(parse_command(&command), BackendCommand::Volume(ip, volume)
+                    if ip == IP && volume == expected),
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            parse_command(&format!("VOL {IP} NaN")),
+            BackendCommand::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn parses_hinted_volume_array_and_legacy_percentages() {
+        for (percent, expected) in [
+            (-1, 0.0),
+            (0, 0.0),
+            (1, 0.01),
+            (15, 0.15),
+            (100, 1.0),
+            (101, 1.0),
+        ] {
+            for command in [
+                format!("VOL_HINTED [{ENDPOINT}, {percent}]"),
+                format!("VOL_HINTED {percent} {ENDPOINT}"),
+                format!("VOL_HINTED {ENDPOINT} {percent}"),
+            ] {
+                assert!(
+                    matches!(parse_command(&command), BackendCommand::VolumeHinted(endpoint, volume)
+                        if endpoint.ip == IP && endpoint.instance_name == "Living Room {RAOP}"
+                            && endpoint.is_raop && volume == expected),
+                    "{command}"
+                );
+            }
+        }
     }
 }

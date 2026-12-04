@@ -1,8 +1,8 @@
 # AirStereo2
 
-[English](README.en.md) · [下载 1.1.2](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.2)
+[English](README.en.md) · [下载 1.1.3](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.3)
 
-**将 Windows 电脑正在播放的声音，通过局域网无线发送到兼容 AirPlay / AirPlay 2 的音响。** 当前版本：**1.1.2**（AirStereo2）。
+**将 Windows 电脑正在播放的声音，通过局域网无线发送到兼容 AirPlay / AirPlay 2 的音响。** 当前版本：**1.1.3**。
 
 AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游戏与日常应用声音。通过右下角系统托盘选择音响即可开始投送，无需导入音频文件，也不依赖蓝牙。
 
@@ -15,6 +15,7 @@ AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游
 | 无损编码与双采样率 | 默认采用 `ALAC · 无损` 并支持 `PCM · 兼容模式`；支持 `44.1 kHz · 标准兼容` 与 `48 kHz · 视频直通` 输出采样率 |
 | 手动 / 实时音量控制 | 默认拖动后点击右侧 ✓ 应用；开启实时音量调整后拖动即时同步 |
 | 系统音量自动同步 | 可选将 Windows 键盘/任务栏系统音量键实时同步到 AirStereo2 |
+| 音响与 Siri 媒体控制 | 兼容的音响和 Siri 可控制 Windows 当前媒体会话的播放、暂停、上一首和下一首 |
 | 本机静音防抖守护 | 串流期间自动静音电脑扬声器；若调整系统音量导致解除静音，约 0.5 秒后自动重新静音，停止播放后恢复原静音状态 |
 | 延迟缓冲五档可调 | 提供 `自动`、`低延迟 · 200 ms`、`均衡 · 300 ms`、`稳定 · 500 ms`、`自定义（0–1000 ms）`，播放期间锁定，停止后可调 |
 | 十段均衡器 | 设置内集成竖向十段 EQ 与多种风格预设，调整即时生效，关闭后完全旁路 |
@@ -24,8 +25,8 @@ AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游
 | 中文 / English | 设置内即时切换并保存软件语言，日志显示与导出报告同步按语言自动转换时区 |
 | 托盘快捷控制与免打扰 | 托盘悬停显示实时播放状态与音量；右键支持“快速连接音响”与“停止播放”；设置内可开关系统通知 |
 | 启动与默认音响自动连接 | 支持开机自启、开机静默启动；设置页可视化勾选默认音响，启动时自动连接并支持自动重试 |
-| 诊断日志与网络/防火墙体检 | 支持一键检查设备网络、原生 COM 接口修复 Windows 防火墙规则、导出故障诊断报告及 4 MB / 8 MB 自动日志轮转 |
-| 应用内检查与覆盖更新 | 内置检查本仓库正式 Release 更新，支持应用内下载安装包、SHA-256 完整性校验与一键覆盖升级 |
+| 诊断日志与网络/防火墙体检 | 支持检测接收设备的 TCP 连通性、通过原生 COM 接口修复 Windows 防火墙规则、导出故障诊断报告及 4 MB / 8 MB 自动日志轮转 |
+| 应用内检查与覆盖更新 | 支持应用内下载安装包、SHA-256 完整性校验与覆盖升级，可选择在安装完成后删除下载的 MSI |
 
 ## 截图
 
@@ -36,7 +37,7 @@ AirStereo2 采集系统默认输出设备的混音，适合音乐、视频、游
 
 ## 安装
 
-- **MSI 独立安装版**：[AirStereo2-1.1.2-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.2/AirStereo2-1.1.2-x64.msi)（约 67.6 MB）
+- **MSI 独立安装版**：[AirStereo2-1.1.3-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.3/AirStereo2-1.1.3-x64.msi)（52.15 MB，49.73 MiB）
   - 简体中文安装向导，内置 MIT 许可协议说明，支持自定义安装目录；
   - 自动检测本机已安装的旧版本并提示覆盖更新，自动记住上次安装目录并优雅关闭运行中的实例；
   - 安装完成页支持直接勾选“立即启动 AirStereo2”。
@@ -66,6 +67,6 @@ ALAC 与 PCM 在相同采样率下保留完全相同的无损音频样本；ALAC
 
 ## 文档与许可
 
-[1.1.2 更新说明](docs/releases/v1.1.2.md) · [CHANGELOG](CHANGELOG.md) · [MIT 许可证](LICENSE)
+[1.1.3 更新说明](docs/releases/v1.1.3.md) · [CHANGELOG](CHANGELOG.md) · [MIT 许可证](LICENSE)
 
 项目采用 [MIT 许可证](LICENSE) 开源发布。AirStereo2 是独立项目，与 Apple 无关联；AirPlay、HomePod 等商标均归其各自所有者所有。

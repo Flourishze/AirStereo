@@ -22,6 +22,9 @@ public static class DeviceConnectionMachine
 		}
 		switch (evt.Kind)
 		{
+		case "STANDBY" when state.IsConnected:
+		case "ACTIVE" when state.IsConnected:
+			return new DeviceTransition(state with { IsStandby = evt.Kind == "STANDBY" }, DeviceEffects.None);
 		case "CONNECTED":
 			return new DeviceTransition(state with
 			{

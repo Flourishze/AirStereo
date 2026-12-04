@@ -8,6 +8,7 @@ public static class NetworkCheckHint
 {
 	private static readonly Dictionary<string, (string Key, string English)> Hints = new Dictionary<string, (string, string)>(StringComparer.Ordinal)
 	{
+		["receiver_tcp_unreachable"] = ("Network_Hint_ReceiverTcpUnreachable", "Network check: the speaker did not accept a TCP connection on its advertised AirPlay port."),
 		["firewall_blocks_app"] = ("Network_Hint_FirewallBlocksApp", "Network check: Windows Firewall is blocking AirStereo2 on this network, so the speaker cannot send timing data back. In Windows Security › Firewall & network protection › Allow an app through firewall, allow AirStereo2 for this network type."),
 		["firewall_blocks_all_inbound"] = ("Network_Hint_FirewallBlocksAllInbound", "Network check: Windows Firewall is set to block all incoming connections, so the speaker cannot send timing data back. Turn off “Blocks all incoming connections” in Windows Security › Firewall & network protection."),
 		["firewall_no_allow_rule"] = ("Network_Hint_FirewallNoAllowRule", "Network check: no Windows Firewall rule lets AirStereo2 receive data from speakers on this network. Allow AirStereo2 in Windows Security › Firewall & network protection › Allow an app through firewall."),

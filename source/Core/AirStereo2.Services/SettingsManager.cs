@@ -1136,8 +1136,9 @@ public static class SettingsManager
 					json = SerializeConfig(_config);
 					_savePending = false;
 				}
-				catch (Exception)
+				catch (Exception ex)
 				{
+					RecordSaveFailureUnlocked(ex);
 					_savePending = true;
 					return;
 				}
@@ -1356,6 +1357,7 @@ public static class SettingsManager
 	{
 		lock (_lock)
 		{
+			if (_config.Devices.TryGetValue(ip, out var existing) && existing?.Volume == volume) return;
 			if (!_config.Devices.ContainsKey(ip))
 			{
 				_config.Devices[ip] = new DeviceConfig();

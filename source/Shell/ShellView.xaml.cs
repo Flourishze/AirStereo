@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 
 namespace AirStereo2;
@@ -12,6 +13,8 @@ public sealed partial class ShellView : UserControl
     readonly Dictionary<string, DeviceRow> rows = new();
     readonly TextBlock emptyDevices;
     bool updating, applying, masterEditing;
+    readonly HashSet<uint> volumePointers = new();
+    int pendingVolumeWrites;
     readonly DispatcherTimer volumeDelay = new() { Interval = TimeSpan.FromMilliseconds(100) };
     internal event Action? SettingsRequested;
     internal event Action? HideRequested;
@@ -60,20 +63,44 @@ public sealed partial class ShellView : UserControl
             Margin = new Thickness(4, 4, 4, 4)
         };
         Volume.Value = 50;
+        Volume.IsEnabled = false;
+        ApplyVolume.IsEnabled = false;
         RealtimeVolume.IsChecked = UiPreferences.Read("realtimeVolume", true);
-        RealtimeVolume.Click += (_, _) => { UiPreferences.Set("realtimeVolume", RealtimeVolume.IsChecked == true); if (RealtimeVolume.IsChecked == true) _ = client.Set("MasterVolume", Math.Round(Volume.Value), "main"); };
+        RealtimeVolume.Click += (_, _) => {
+            bool realtime = RealtimeVolume.IsChecked == true;
+            volumeDelay.Stop();
+            masterEditing = false;
+            UiPreferences.Set("realtimeVolume", realtime);
+            if (realtime && client.Ready) {
+                updating = true;
+                try { Volume.Value = client.Snapshot.Number("masterVolume", 50); }
+                finally { updating = false; }
+            }
+        };
+        Volume.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) => volumePointers.Add(e.Pointer.PointerId)), true);
+        var finishVolumePointer = new PointerEventHandler((_, e) => volumePointers.Remove(e.Pointer.PointerId));
+        Volume.AddHandler(PointerReleasedEvent, finishVolumePointer, true);
+        Volume.AddHandler(PointerCanceledEvent, finishVolumePointer, true);
+        Volume.AddHandler(PointerCaptureLostEvent, finishVolumePointer, true);
         Volume.ValueChanged += (_, _) => {
             VolumeValue.Text = Math.Round(Volume.Value) + "%";
-            if (updating) return;
+            if (updating || !client.Ready) return;
             masterEditing = true;
-            volumeDelay.Stop(); volumeDelay.Start();
+            if (RealtimeVolume.IsChecked == true) {
+                volumeDelay.Stop();
+                volumeDelay.Start();
+            }
         };
         volumeDelay.Tick += async (_, _) => {
             volumeDelay.Stop();
-            if (RealtimeVolume.IsChecked == true) await client.Set("MasterVolume", Math.Round(Volume.Value), "main");
-            masterEditing = false;
+            if (masterEditing && RealtimeVolume.IsChecked == true) await SendMasterVolumeAsync();
         };
-        ApplyVolume.Click += async (_, _) => { VolumeApplied?.Invoke(); masterEditing = true; await client.Set("MasterVolume", Math.Round(Volume.Value), "main"); masterEditing = false; };
+        ApplyVolume.Click += async (_, _) => {
+            if (!client.Ready) return;
+            volumeDelay.Stop();
+            VolumeApplied?.Invoke();
+            await SendMasterVolumeAsync();
+        };
         RefreshButton.Click += async (_, _) => await client.Command("RefreshCommand", "home");
         Settings.Click += (_, _) => SettingsRequested?.Invoke();
         Hide.Click += (_, _) => HideRequested?.Invoke();
@@ -89,8 +116,10 @@ public sealed partial class ShellView : UserControl
                     foreach (var d in preempted)
                         await client.Command("ToggleConnectionCommand", d.Text("id"));
                 } else {
-                    foreach (var row in rows.Values.Where(r => r.Selected).ToArray())
-                        await client.Command("ToggleConnectionCommand", row.Id);
+                    var selected = rows.Values.Where(r => r.Selected).Select(r => r.Id).ToArray();
+                    if (await client.Send("validateSelection", value: selected))
+                        foreach (var id in selected)
+                            if (!await client.Command("ToggleConnectionCommand", id)) break;
                 }
             } finally { applying = false; Refresh(); }
         };
@@ -111,6 +140,15 @@ public sealed partial class ShellView : UserControl
         WinUiLanguage.Changed += Refresh;
         InAppUpdater.StateChanged += RefreshUpdateBadge;
         RefreshUpdateBadge();
+        if (client.Ready) Refresh();
+    }
+
+    async Task SendMasterVolumeAsync()
+    {
+        masterEditing = false;
+        pendingVolumeWrites++;
+        try { await client.Set("MasterVolume", (int)Math.Round(Volume.Value), "main"); }
+        finally { pendingVolumeWrites--; }
     }
 
     internal void RefreshUpdateBadge()
@@ -155,14 +193,17 @@ public sealed partial class ShellView : UserControl
             }
             bool connected = devices.Any(d => d.Flag("IsConnected"));
             bool connecting = devices.Any(d => d.Flag("IsConnecting"));
-            bool standby = devices.Any(d => d.Flag("IsStandby"));
+            bool standby = connected && devices.Where(d => d.Flag("IsConnected")).All(d => d.Flag("IsStandby"));
             var preempted = devices.Where(d => d.Flag("IsPreempted")).ToArray();
             var failed = devices.Where(d => d.Flag("IsFailed")).ToArray();
             if (connected) hadConnectedSession = true;
             else if (!connecting && preempted.Length == 0 && failed.Length == 0) hadConnectedSession = false;
 
             RefreshButton.IsEnabled = !scanning;
-            if (!masterEditing && RealtimeVolume.IsChecked == true) Volume.Value = snapshot.Number("masterVolume", 50);
+            if (!masterEditing && pendingVolumeWrites == 0 && volumePointers.Count == 0)
+                Volume.Value = snapshot.Number("masterVolume", 50);
+            Volume.IsEnabled = true;
+            ApplyVolume.IsEnabled = true;
             VolumeValue.Text = Math.Round(Volume.Value) + "%";
             string statusBase;
             if (preempted.Length > 0 && !connected) {
@@ -183,7 +224,7 @@ public sealed partial class ShellView : UserControl
                 statusBase = WinUiLanguage.T("扫描中…");
             } else if (connecting) {
                 statusBase = WinUiLanguage.T(hadConnectedSession ? "连接中断，正在重连…" : "连接中…");
-            } else if (standby && !connected) {
+            } else if (standby) {
                 statusBase = WinUiLanguage.T("静音待机中");
             } else if (connected) {
                 statusBase = WinUiLanguage.T("播放中");

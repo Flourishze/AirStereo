@@ -1,6 +1,7 @@
 use crate::events_channel::{map_remote_command_str, normalize_volume_percent, ReceiverEvent};
 use airplay_core::Result;
 use parking_lot::Mutex;
+use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -18,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 pub struct DacpServer {
     pub port: u16,
     registry: Arc<Mutex<HashMap<String, IpAddr>>>,
+    discovery: Option<ServiceDaemon>,
+    services: HashMap<IpAddr, String>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -77,14 +80,41 @@ impl DacpServer {
         Ok(Self {
             port,
             registry,
+            discovery: ServiceDaemon::new().map_err(|e| tracing::warn!("DACP discovery unavailable: {e}")).ok(),
+            services: HashMap::new(),
             stop_tx,
         })
     }
 
-    pub fn register_peer(&self, active_remote: String, ip: IpAddr) {
-        let mut reg = self.registry.lock();
-        reg.retain(|_, v| *v != ip);
-        reg.insert(active_remote, ip);
+    pub fn register_peer(&mut self, ip: IpAddr, (token, id): (&str, &str)) {
+        self.unregister_peer(ip);
+        self.registry.lock().insert(token.to_owned(), ip);
+        if let Some(daemon) = &self.discovery {
+            let instance = format!("iTunes_Ctrl_{id}");
+            let host = format!("airstereo-{id}.local.");
+            let result = ServiceInfo::new("_dacp._tcp.local.", &instance, &host, "", self.port, None)
+                .and_then(|info| {
+                    let name = info.get_fullname().to_owned();
+                    daemon.register(info.enable_addr_auto())?;
+                    self.services.insert(ip, name);
+                    Ok(())
+                });
+            if let Err(e) = result { tracing::warn!("DACP advertisement failed: {e}"); }
+        }
+    }
+
+    pub fn unregister_peer(&mut self, ip: IpAddr) {
+        self.registry.lock().retain(|_, v| *v != ip);
+        if let (Some(daemon), Some(name)) = (&self.discovery, self.services.remove(&ip)) {
+            let _ = daemon.unregister(&name);
+        }
+    }
+
+    pub fn clear_peers(&mut self) {
+        self.registry.lock().clear();
+        if let Some(daemon) = &self.discovery {
+            for (_, name) in self.services.drain() { let _ = daemon.unregister(&name); }
+        }
     }
 
     pub fn stop(&self) {
@@ -94,6 +124,8 @@ impl DacpServer {
 
 impl Drop for DacpServer {
     fn drop(&mut self) {
+        self.clear_peers();
+        if let Some(daemon) = &self.discovery { let _ = daemon.shutdown(); }
         self.stop();
     }
 }
@@ -121,14 +153,8 @@ fn handle_dacp_request(
     let ip = {
         let reg = registry.lock();
         match active_remote.as_deref().and_then(|ar| reg.get(ar).copied()) {
-            Some(ip) => ip,
-            None => {
-                // Allow if registry is empty only for local debug; otherwise enforce 403 Forbidden (dacp.c L2109)
-                if !reg.is_empty() {
-                    return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
-                }
-                fallback_ip
-            }
+            Some(ip) if ip == fallback_ip => ip,
+            _ => return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         }
     };
 
@@ -140,11 +166,13 @@ fn handle_dacp_request(
                 if let Some((k, v)) = pair.split_once('=') {
                     if k.eq_ignore_ascii_case("dmcp.volume") {
                         if let Ok(fv) = v.parse::<f32>() {
+                            if !(0.0..=100.0).contains(&fv) { continue; }
                             let pct = fv.clamp(0.0, 100.0).round() as u8;
                             let _ = tx.send(ReceiverEvent::Volume(ip, pct));
                         }
                     } else if k.eq_ignore_ascii_case("dmcp.device-volume") {
                         if let Ok(db) = v.parse::<f32>() {
+                            if !(-144.0..=0.0).contains(&db) { continue; }
                             let pct = normalize_volume_percent(db);
                             let _ = tx.send(ReceiverEvent::Volume(ip, pct));
                         }
@@ -157,4 +185,34 @@ fn handle_dacp_request(
     }
 
     b"HTTP/1.1 204 No Content\r\nDAAP-Server: AirStereo2\r\n\r\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_registered_peer_and_token_dispatch() {
+        let (stop_tx, _) = watch::channel(false);
+        let mut server = DacpServer { port: 0, registry: Default::default(), stop_tx, discovery: None, services: Default::default() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let other = IpAddr::from([127, 0, 0, 2]);
+        let request = |s: &DacpServer, ip, token| {
+            let head = format!("GET /ctrl-int/1/nextitem HTTP/1.1\r\nActive-Remote: {token}");
+            handle_dacp_request(&head, ip, &s.registry, &tx)
+        };
+        assert!(request(&server, peer, "123").starts_with(b"HTTP/1.1 403"));
+        server.register_peer(peer, ("123", "abcdef"));
+        assert!(request(&server, other, "123").starts_with(b"HTTP/1.1 403"));
+        assert!(request(&server, peer, "456").starts_with(b"HTTP/1.1 403"));
+        assert!(request(&server, peer, "123").starts_with(b"HTTP/1.1 204"));
+        assert!(matches!(rx.try_recv(), Ok(ReceiverEvent::RemoteCommand(ip, "NEXT")) if ip == peer));
+        server.unregister_peer(peer);
+        assert!(request(&server, peer, "123").starts_with(b"HTTP/1.1 403"));
+        server.register_peer(peer, ("456", "abcdef"));
+        server.clear_peers();
+        assert!(request(&server, peer, "456").starts_with(b"HTTP/1.1 403"));
+        assert!(rx.try_recv().is_err());
+    }
 }

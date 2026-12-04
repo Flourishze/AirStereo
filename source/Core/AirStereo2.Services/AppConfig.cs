@@ -28,7 +28,7 @@ public class AppConfig
 
 	public bool ReceiverMediaControlEnabled { get; set; } = true;
 
-	public bool SendNowPlayingMetadata { get; set; } = true;
+	public bool SendNowPlayingMetadata { get; set; }
 
 	public bool AutomaticReceiverRecoveryEnabled { get; set; } = true;
 

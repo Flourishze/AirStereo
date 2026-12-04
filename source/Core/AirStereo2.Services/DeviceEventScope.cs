@@ -22,6 +22,10 @@ public sealed class DeviceEventScope
 
 	public DeviceEventRoute Route(BackendEvent evt)
 	{
+		// Older engines emitted session-wide standby changes. Only connected
+		// devices apply these transitions in DeviceConnectionMachine.
+		if (evt.Tag == "Status" && evt.Kind is "STANDBY" or "ACTIVE" && evt.GetString("ip") == null)
+			return DeviceEventRoute.Connection;
 		if (evt.Is("Latency", "OVERRIDE_APPLIED"))
 		{
 			return DeviceEventRoute.ResetLatencySmoothing;

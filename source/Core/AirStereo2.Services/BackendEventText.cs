@@ -26,6 +26,8 @@ public static class BackendEventText
 	{
 		["Status CONNECTING"] = new(string, Field)[1] { ("ip", Field.Text) },
 		["Status CONNECTED"] = new(string, Field)[1] { ("ip", Field.Text) },
+		["Status ACTIVE"] = new(string, Field)[1] { ("ip", Field.Text) },
+		["Status STANDBY"] = new(string, Field)[1] { ("ip", Field.Text) },
 		["Status CALIBRATING"] = new(string, Field)[1] { ("ip", Field.Text) },
 		["Status CALIBRATION_SLOW"] = new(string, Field)[1] { ("ip", Field.Text) },
 		["Status DISCONNECTED"] = new(string, Field)[1] { ("ip", Field.Text) },

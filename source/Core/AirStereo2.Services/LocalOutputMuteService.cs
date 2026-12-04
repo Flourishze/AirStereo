@@ -43,6 +43,7 @@ public sealed class LocalOutputMuteService : IDisposable, IMMNotificationClient
 
 	public void SetEnabled(bool enabled)
 	{
+		if (!_started) return;
 		Dispatch(delegate
 		{
 			if (!_disposed)
@@ -220,7 +221,7 @@ public sealed class LocalOutputMuteService : IDisposable, IMMNotificationClient
 		}
 	}
 
-	private static void RecoverAbandonedLease()
+	internal static void RecoverAbandonedLease()
 	{
 		//IL_0060: Unknown result type (might be due to invalid IL or missing references)
 		//IL_0066: Expected O, but got Unknown

@@ -1,5 +1,23 @@
 # 更新记录
 
+## 1.1.3 — 2026-12-05（Asia/Shanghai）
+
+### 简体中文
+
+- 修复音响音量 `1%` 被误读为 `100%`、勾选实时音量调整时音量突跳的问题。切换 Windows 默认播放设备时避免误推音量，并修复串流期间本机静音与停止后恢复的行为。
+- 修复提交空密码或 PIN 时认证弹窗可能卡住的问题。校验 RTSP 音量响应状态和请求序号，失败时降低轮询频率，并避免高频写入设置。
+- 支持兼容音响和 Siri 反向控制 Windows 当前媒体会话，包括播放、暂停、上一首和下一首。取消冗余的专辑封面推送，并对认证与媒体元数据日志进行脱敏。
+- “检查设备网络”会对实际接收设备进行 TCP 连通性检测。应用内更新确认弹窗支持选择在安装完成后删除下载的 MSI。
+- Windows x64 独立安装包为 52.15 MB，仍内置运行环境并提供简体中文和英文应用资源。
+
+### English
+
+- Fixed receiver volume being read as `100%` when set to `1%`, and sudden volume changes when live adjustment was enabled. Switching the default Windows playback device no longer sends unintended volume updates, and local mute and restore behavior has been corrected.
+- Fixed authentication dialogs that could stall when an empty password or PIN was submitted. Volume updates now validate RTSP response status and sequence, back off after polling failures, and avoid frequent writes to settings.
+- Compatible speakers and Siri can control the active Windows media session: play, pause, previous track, and next track. Removed redundant album artwork updates and redacted authentication and media metadata in logs.
+- **Check receiver network** now tests TCP connectivity to the receiver itself. The in-app update confirmation dialog offers to delete the downloaded MSI after installation.
+- The standalone Windows x64 installer is 52.15 MB and includes the runtime and Simplified Chinese and English application resources.
+
 ## 1.1.2 — 2026-12-02（Asia/Shanghai）
 
 - 新增 Apple TV（含 tvOS 26）交互式屏幕 PIN 配对与 Ed25519 长期凭据持久化，支持 HomePod / Apple TV AirPlay 访问密码认证、DPAPI 记住密码、立体声对合并弹窗及「设置 → 诊断与网络 → 网络与防火墙 → 清除配对与密码…」。

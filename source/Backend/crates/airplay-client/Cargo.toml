@@ -17,3 +17,4 @@ rand.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
+mdns-sd.workspace = true

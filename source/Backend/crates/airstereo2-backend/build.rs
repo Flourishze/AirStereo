@@ -48,7 +48,7 @@ fn main() {
     let icon_dst = out_dir.join("AirStereo2.ico");
     fs::copy(&icon_src, &icon_dst).expect("copy AirStereo2.ico to OUT_DIR");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.2".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.3".to_string());
     let nums: Vec<u16> = pkg_ver
         .split('.')
         .take(3)

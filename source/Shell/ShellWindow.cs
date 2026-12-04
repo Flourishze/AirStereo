@@ -57,6 +57,7 @@ internal sealed class ShellWindow : Window
             await client.Send("setSampleRate", value: savedSampleRate == 48000 ? 48000 : 44100);
             await client.Send("initialize", value: (long)hwnd);
             await client.Send("startup", value: Environment.GetCommandLineArgs().Contains("--tray"));
+            InAppUpdater.TryRunPendingPostInstallCleanup();
             _ = InAppUpdater.CheckQuietlyIfEnabledAsync();
         };
         Content = view;
@@ -311,6 +312,8 @@ internal sealed class ShellWindow : Window
         }
         var panel = new StackPanel { Spacing = 12, MinWidth = 280 };
         bool hasInputField = false;
+        PasswordBox? passwordBox = null;
+        string? passwordKey = null;
         foreach (var field in message.List("fields")) {
             string key = ((int)field.Number("id")).ToString();
             switch (field.Text("type")) {
@@ -323,7 +326,13 @@ internal sealed class ShellWindow : Window
                 case "password":
                     hasInputField = true;
                     var password = new PasswordBox { MaxLength = (int)field.Number("maxLength", 256) };
-                    password.PasswordChanged += async (_, _) => await client.Send("dialogInput", name: key, value: password.Password, index: id);
+                    passwordBox = password;
+                    passwordKey = key;
+                    password.PasswordChanged += async (_, _) => {
+                        if (activeDialog != null && activeDialogId == id)
+                            activeDialog.IsPrimaryButtonEnabled = !string.IsNullOrEmpty(password.Password);
+                        await client.Send("dialogInput", name: key, value: password.Password, index: id);
+                    };
                     panel.Children.Add(password); break;
                 case "check":
                     var check = new CheckBox { Content = field.Text("text"), IsChecked = field.Flag("value") };
@@ -334,10 +343,24 @@ internal sealed class ShellWindow : Window
         try {
             if (settings == null) Open(); else settings.Activate();
             var root = settings?.RootForDialogs.XamlRoot ?? view.XamlRoot;
+            bool initialPrimaryEnabled = passwordBox != null ? !string.IsNullOrEmpty(passwordBox.Password) : message.Flag("primaryEnabled");
             var dialog = new ContentDialog { Title = message.Text("title"), Content = new ScrollViewer { Content = panel, MaxHeight = 430 },
                 PrimaryButtonText = message.Text("primary"), SecondaryButtonText = message.Text("secondary"), CloseButtonText = message.Text("close", WinUiLanguage.T("关闭")),
                 DefaultButton = hasInputField ? ContentDialogButton.Primary : ContentDialogButton.None,
-                IsPrimaryButtonEnabled = message.Flag("primaryEnabled"), XamlRoot = root };
+                IsPrimaryButtonEnabled = initialPrimaryEnabled, XamlRoot = root };
+            if (passwordBox != null && passwordKey != null) {
+                var pwdField = passwordBox;
+                var pwdKey = passwordKey;
+                dialog.PrimaryButtonClick += async (_, args) => {
+                    if (string.IsNullOrEmpty(pwdField.Password)) {
+                        args.Cancel = true;
+                        return;
+                    }
+                    var deferral = args.GetDeferral();
+                    try { args.Cancel = !await client.Send("dialogInput", name: pwdKey, value: pwdField.Password, index: id); }
+                    finally { deferral.Complete(); }
+                };
+            }
             activeDialog = dialog; activeDialogId = id;
             var result = await UiDialogs.Show(dialog);
             await client.Send("dialogResult", value: result == ContentDialogResult.Primary ? "Primary" : result == ContentDialogResult.Secondary ? "Secondary" : "None", index: id);
@@ -347,23 +370,32 @@ internal sealed class ShellWindow : Window
 
     async void CheckPinRequests() {
         if (quitting) return;
-        var devices = client.Snapshot.List("devices");
-        promptedPins.RemoveWhere(id => !devices.Any(d => d.Text("id") == id && d.Flag("IsPinRequested")));
+        var devices = client.Snapshot.List("devices").SelectMany(d =>
+            d.List("members") is { Length: > 0 } members ? members : new[] { d }).ToArray();
+        promptedPins.RemoveWhere(ip => !devices.Any(d => d.Text("PendingPinAddress") == ip && d.Flag("IsPinRequested")));
         if (pinShowing || activeDialog != null) return;
-        var target = devices.FirstOrDefault(d => d.Flag("IsPinRequested") && !promptedPins.Contains(d.Text("id")));
+        var target = devices.FirstOrDefault(d => d.Flag("IsPinRequested") && !promptedPins.Contains(d.Text("PendingPinAddress")));
         if (target.ValueKind != System.Text.Json.JsonValueKind.Object) return;
-        string id = target.Text("id"); promptedPins.Add(id); pinShowing = true;
+        string id = target.Text("id"), ip = target.Text("PendingPinAddress"); promptedPins.Add(ip); pinShowing = true;
         try {
             Open();
             var input = new TextBox { Header = WinUiLanguage.T("音响屏幕上的配对码"), PlaceholderText = "1234", MaxLength = 12 };
             var dialog = new ContentDialog { Title = target.Text("Name"), Content = input, PrimaryButtonText = WinUiLanguage.T("确认配对"), CloseButtonText = WinUiLanguage.T("取消"), DefaultButton = ContentDialogButton.Primary, XamlRoot = view.XamlRoot };
-            if (await UiDialogs.Show(dialog) == ContentDialogResult.Primary) {
-                await client.Set("PinCode", input.Text, id); await client.Command("SubmitPinCommand", id);
-            } else await client.Command("CancelPinCommand", id);
+            input.MaxLength = 8;
+            dialog.IsPrimaryButtonEnabled = false;
+            input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = input.Text.Length >= 4 && input.Text.All(char.IsAsciiDigit);
+            dialog.PrimaryButtonClick += async (_, args) => {
+                var deferral = args.GetDeferral();
+                try { args.Cancel = !(await client.Set("PinCode", input.Text, id) && await client.Send("command", id, "SubmitPinCommand", ip)); }
+                finally { deferral.Complete(); }
+            };
+            if (await UiDialogs.Show(dialog) != ContentDialogResult.Primary) await client.Send("command", id, "CancelPinCommand", ip);
         } catch (Exception ex) {
             UiPreferences.Record(ex.ToString());
-            promptedPins.Remove(id);
+            promptedPins.Remove(ip);
+            return;
         } finally { pinShowing = false; }
+        CheckPinRequests();
     }
 
     void OnPreferenceChanged(string key) => DispatcherQueue.TryEnqueue(() => {

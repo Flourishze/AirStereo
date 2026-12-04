@@ -2,9 +2,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string]$PayloadDirectory = 'dist\release-1.1.2-pure',
+    [string]$PayloadDirectory = 'dist\release-1.1.3-pure',
     [string]$OutputDirectory = 'dist',
-    [string]$Version = '1.1.2',
+    [string]$Version = '1.1.3',
     [string]$OutputFileName = '',
     [string]$PackagesRoot = '',
     [string]$WixExe = 'wix-tools\wix-4.0.6\tools\net6.0\any\wix.exe',

@@ -1,8 +1,8 @@
 # AirStereo2
 
-[简体中文](README.md) · [Download 1.1.2](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.2)
+[简体中文](README.md) · [Download 1.1.3](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.3)
 
-**Stream audio playing on your Windows PC over your local network to compatible AirPlay / AirPlay 2 speakers.** Current release: **1.1.2** (AirStereo2).
+**Stream audio playing on your Windows PC over your local network to compatible AirPlay / AirPlay 2 speakers.** Current release: **1.1.3**.
 
 AirStereo2 captures the system mix from your default Windows output device for music, video, games, and everyday applications. Select speakers from the system tray panel and start streaming with no audio file imports and no Bluetooth required.
 
@@ -15,6 +15,7 @@ AirStereo2 captures the system mix from your default Windows output device for m
 | Lossless codec & dual sample rates | Defaults to `ALAC · Lossless` with optional `PCM · Compatibility`; supports `44.1 kHz · Standard` and `48 kHz · Video passthrough` |
 | Manual / live volume control | Drag and click ✓ to apply, or enable live volume adjustment for instant updates |
 | System volume sync | Optional automatic sync from Windows keyboard/taskbar volume controls to AirStereo2 |
+| Speaker and Siri media controls | Use compatible speakers or Siri to play, pause, and skip tracks in the active Windows media session |
 | Local mute guard | Automatically mutes local PC speakers while streaming; if system volume adjustment unmutes Windows, automatically re-mutes after ~0.5 s and restores the original mute state when stopped |
 | Five latency buffer tiers | Choose `Automatic`, `Low latency · 200 ms`, `Balanced · 300 ms`, `Stable · 500 ms`, or `Custom (0–1000 ms)` (locked while playing) |
 | Ten-band equalizer | Vertical 10-band EQ in Settings with built-in presets, real-time effect, and clean bypass when disabled |
@@ -24,8 +25,8 @@ AirStereo2 captures the system mix from your default Windows output device for m
 | Chinese / English | Instant bilingual switching with saved preference; live logs and exported reports automatically format timestamps by language (`UTC` / `+08:00`) |
 | Tray shortcuts & notifications | Dynamic tray hover status and volume, right-click quick connect / stop playback, and a notification toggle in Settings |
 | Startup & default speakers | Windows auto-start, silent tray startup, and a visible speaker checklist in Settings for automatic launch connection |
-| Diagnostics, network & firewall | Check speaker reachability, repair Windows Firewall rules natively via Windows COM APIs, export diagnostic reports, and keep `service.log` bounded with 4 MB / 8 MB log rotation |
-| In-app GitHub updater | Checks official releases in this repository with in-app MSI download, SHA-256 verification, and one-click in-place upgrade |
+| Diagnostics, network & firewall | Test TCP connectivity to receivers, repair Windows Firewall rules via Windows COM APIs, export diagnostic reports, and keep `service.log` bounded with 4 MB / 8 MB log rotation |
+| In-app GitHub updater | Download and verify the MSI with SHA-256, upgrade in place, and optionally delete the download after installation |
 
 ## Screenshots
 
@@ -36,7 +37,7 @@ AirStereo2 captures the system mix from your default Windows output device for m
 
 ## Installation
 
-- **Standalone MSI Installer**: [AirStereo2-1.1.2-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.2/AirStereo2-1.1.2-x64.msi) (~67.6 MB)
+- **Standalone MSI installer**: [AirStereo2-1.1.3-x64.msi](https://github.com/Flourishze/AirStereo/releases/download/v1.1.3/AirStereo2-1.1.3-x64.msi) (52.15 MB, 49.73 MiB)
   - Simplified Chinese installation wizard with MIT license text and customizable install directory;
   - Detects existing installations for in-place upgrade, remembers the previous install path, and cleanly closes running instances before updating;
   - Includes a **Launch AirStereo2** option on the completion screen.
@@ -66,6 +67,6 @@ See [docs/BUILD.md](docs/BUILD.md) or run [build.ps1](build.ps1) from the reposi
 
 ## Documentation and license
 
-[1.1.2 release notes](docs/releases/v1.1.2.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[1.1.3 release notes](docs/releases/v1.1.3.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
 Licensed under the [MIT License](LICENSE). AirStereo2 is an independent project and is not affiliated with Apple. AirPlay, HomePod, and other trademarks belong to their respective owners.

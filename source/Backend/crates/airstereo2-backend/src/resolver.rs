@@ -39,12 +39,25 @@ impl DeviceResolver {
 
     pub fn resolve_hinted(&self, sel: &FrontendEndpointSelection) -> Option<DeviceDescriptor> {
         let key = (sel.is_raop, sel.instance_name.to_ascii_lowercase());
-        if let Some(d) = self.by_instance.get(&key) {
+        let ip = sel.ip.parse::<IpAddr>().ok()?;
+        if let Some(d) = self.by_instance.get(&key).filter(|d| d.addresses.contains(&ip)) {
             return Some(d.clone());
         }
-        sel.ip
-            .parse::<IpAddr>()
-            .ok()
-            .and_then(|ip| self.by_ip.get(&ip).cloned())
+        self.resolve_by_ip(ip)
     }
+}
+
+#[test]
+fn duplicate_instance_does_not_redirect_to_another_address() {
+    let mut resolver = DeviceResolver::default();
+    for (ip, port) in [("127.0.0.1", 7000), ("127.0.0.2", 7100)] {
+        resolver.seed_frontend_hint(&FrontendDeviceHint { instance_name: "Office".into(), addresses: vec![ip.into()],
+            port, is_raop: false, txt_records: Default::default() });
+    }
+    let mut selection = FrontendEndpointSelection { ip: "127.0.0.1".into(), instance_name: "Office".into(), is_raop: false };
+    assert_eq!(resolver.resolve_hinted(&selection).unwrap().airplay_port, 7000);
+    selection.ip = "127.0.0.2".into();
+    assert_eq!(resolver.resolve_hinted(&selection).unwrap().airplay_port, 7100);
+    selection.ip = "127.0.0.3".into();
+    assert!(resolver.resolve_hinted(&selection).is_none());
 }

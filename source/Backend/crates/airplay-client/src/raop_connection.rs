@@ -21,6 +21,10 @@ pub struct RaopConnection {
 }
 
 impl RaopConnection {
+    pub fn dacp_peer(&self) -> (&str, &str) {
+        (&self.session.active_remote, &self.session.dacp_id)
+    }
+
     pub async fn connect(device: DeviceDescriptor, ip: IpAddr) -> Result<Self> {
         if device.is_homepod() || device.is_apple_tv() {
             return Err(AirPlayError::Unsupported(format!(
@@ -170,8 +174,7 @@ impl RaopConnection {
         let uri = self.session.session_uri.clone();
         let req = RtspRequest::new("SET_PARAMETER", &uri)
             .body("text/parameters", format!("volume: {db:.6}\r\n").into_bytes());
-        let _ = self.session.request(req).await?;
-        Ok(())
+        crate::check_volume_status(self.session.request(req).await?.status_code)
     }
 
     pub async fn teardown(&mut self) -> Result<()> {

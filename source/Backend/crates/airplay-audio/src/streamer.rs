@@ -333,6 +333,7 @@ pub enum TimingAnchor {
 pub struct AudioStreamer {
     stop: Arc<AtomicBool>,
     targets: Arc<Mutex<Vec<RtpTarget>>>,
+    rtx_cache: Arc<Mutex<HashMap<IpAddr, RtxRingBuffer>>>,
     eq: Arc<Mutex<Equalizer10Band>>,
     latency_samples: Arc<AtomicU32>,
     slew_target_samples: Arc<AtomicU32>,
@@ -779,7 +780,7 @@ impl AudioStreamer {
                         }
 
                         let encoded = encoder.encode_packet(&pcm_i16);
-                        let tgts = targets_c.lock().clone();
+                        let tgts = targets_c.lock();
 
                         // 1 Hz natural sync + immediate first sync / re-anchor (rtp.c L1665-1719, runner.rs 0x140356528)
                         let need_sync = !first_sync_sent
@@ -817,7 +818,7 @@ impl AudioStreamer {
                                 vernier,
                             );
                             cnt_c.servo_ppb.store(servo.last_ppb, Ordering::Relaxed);
-                            for t in &tgts {
+                            for t in tgts.iter() {
                                 if let Some(ctrl) = t.control_addr {
                                     if sync_sock.send_to(&sync_pkt, ctrl).is_err() {
                                         cnt_c.send_errors.fetch_add(1, Ordering::Relaxed);
@@ -829,7 +830,7 @@ impl AudioStreamer {
                         }
 
                         let mut cache = cache_c.lock();
-                        for t in &tgts {
+                        for t in tgts.iter() {
                             let builder = RtpPacketBuilder {
                                 ssrc: t.ssrc,
                                 payload_type: 96,
@@ -863,6 +864,7 @@ impl AudioStreamer {
         Ok(Self {
             stop,
             targets,
+            rtx_cache,
             eq,
             latency_samples,
             slew_target_samples,
@@ -956,7 +958,9 @@ impl AudioStreamer {
     }
 
     pub fn update_targets(&self, new_targets: Vec<RtpTarget>) {
-        *self.targets.lock() = new_targets;
+        let mut targets = self.targets.lock();
+        self.rtx_cache.lock().retain(|ip, _| new_targets.iter().any(|t| t.data_addr.ip() == *ip));
+        *targets = new_targets;
     }
 
     pub fn stop(&mut self) {

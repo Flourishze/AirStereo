@@ -52,8 +52,8 @@ impl EventEmitter {
         self.emit(
             "Engine",
             "BUILD",
-            json!({ "version": "1.1.2.0", "source": "open-rust" }),
-            "1.1.2.0 open-rust mit",
+            json!({ "version": "1.1.3.0", "source": "open-rust" }),
+            "1.1.3.0 open-rust mit",
         );
     }
 
@@ -62,10 +62,6 @@ impl EventEmitter {
             Some(r) => self.emit("Status", kind, json!({ "ip": ip, "reason": r }), &format!("{ip} {r}")),
             None => self.emit("Status", kind, json!({ "ip": ip }), ip),
         }
-    }
-
-    pub fn status_global(&self, kind: &str) {
-        self.emit("Status", kind, json!({}), "");
     }
 
     pub fn latency_drift(&self, ip: &str, drift_ppb: i64, samples: u64) {
@@ -88,10 +84,10 @@ impl EventEmitter {
 
     pub fn remote_command(&self, ip: &str, cmd: &str) {
         self.emit(
-            "Remote",
-            "COMMAND",
+            "MediaCommand",
+            cmd,
             json!({ "ip": ip, "command": cmd }),
-            &format!("{ip} {cmd}"),
+            ip,
         );
     }
 

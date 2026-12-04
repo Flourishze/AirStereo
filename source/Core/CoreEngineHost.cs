@@ -104,6 +104,7 @@ public sealed class CoreEngineHost : IDisposable
 
     // Headless dialog state routed directly to WinUI Shell
     private int _dialogId;
+    private int _dialogRequiredInputId = -1;
     private readonly Dictionary<int, object?> _dialogValues = new();
     private TaskCompletionSource<string>? _dialogResultTcs;
 
@@ -143,9 +144,9 @@ public sealed class CoreEngineHost : IDisposable
         WireDialogs();
 
         _streamer.LogReceived += Log;
-        _mute.Start();
+        LocalOutputMuteService.RecoverAbandonedLease(); // The Shell owns runtime endpoint muting.
         _media.Start();
-        Log("AirStereo2 1.1.2 音频与设备服务已就绪（AirStereo2.Engine.exe）");
+        Log("AirStereo2 1.1.3 音频与设备服务已就绪（AirStereo2.Engine.exe）");
 
         _snapshotTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -248,9 +249,12 @@ public sealed class CoreEngineHost : IDisposable
                     primaryText ?? LocalizationManager.Instance.GetString("Dialog_OK", "OK"),
                     closeText ?? LocalizationManager.Instance.GetString("Dialog_Cancel", "Cancel"),
                     fields.ToArray(),
-                    ct).ConfigureAwait(false);
+                    ct,
+                    primaryEnabled: false,
+                    requiredInputId: 0).ConfigureAwait(false);
                 if (!string.Equals(res, "Primary", StringComparison.OrdinalIgnoreCase)) return null;
                 string pwd = _dialogValues.TryGetValue(0, out var pv) ? pv?.ToString() ?? "" : "";
+                if (string.IsNullOrEmpty(pwd)) return null;
                 bool rem = _dialogValues.TryGetValue(1, out var rv) && rv is bool b && b;
                 return (pwd, rem);
             }
@@ -258,10 +262,11 @@ public sealed class CoreEngineHost : IDisposable
         };
     }
 
-    private async Task<string> ShowWinUiDialogCoreAsync(string title, string? primary, string? close, object[] fields, CancellationToken ct)
+    private async Task<string> ShowWinUiDialogCoreAsync(string title, string? primary, string? close, object[] fields, CancellationToken ct, bool primaryEnabled = true, int requiredInputId = -1)
     {
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         int id = Interlocked.Increment(ref _dialogId);
+        _dialogRequiredInputId = requiredInputId;
         _dialogResultTcs = tcs;
         using var reg = ct.Register(() => tcs.TrySetResult("None"));
         Send(new
@@ -272,12 +277,18 @@ public sealed class CoreEngineHost : IDisposable
             primary,
             secondary = (string?)null,
             close,
-            primaryEnabled = true,
+            primaryEnabled,
             fields
         });
-        string result = await tcs.Task.ConfigureAwait(false);
-        Send(new { kind = "dialogClosed", dialogId = id });
-        return result;
+        try
+        {
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_dialogId == id) _dialogRequiredInputId = -1;
+            Send(new { kind = "dialogClosed", dialogId = id });
+        }
     }
 
     private void HandleDialog(JsonElement request)
@@ -289,6 +300,7 @@ public sealed class CoreEngineHost : IDisposable
             _dialogResultTcs?.TrySetResult(val);
             return;
         }
+        int dialogId = request.TryGetProperty("index", out var idxEl) ? idxEl.GetInt32() : _dialogId;
         int inputId = int.Parse(request.GetProperty("name").GetString()!, CultureInfo.InvariantCulture);
         var valEl = request.GetProperty("value");
         _dialogValues[inputId] = valEl.ValueKind switch
@@ -298,6 +310,11 @@ public sealed class CoreEngineHost : IDisposable
             JsonValueKind.String => valEl.GetString() ?? "",
             _ => valEl.ToString()
         };
+        if (dialogId == _dialogId && inputId == _dialogRequiredInputId)
+        {
+            bool enabled = !string.IsNullOrEmpty(_dialogValues[inputId]?.ToString());
+            Send(new { kind = "dialogState", dialogId, primaryEnabled = enabled });
+        }
     }
 
     private static string SanitizeDialogText(string? raw)
@@ -405,7 +422,6 @@ public sealed class CoreEngineHost : IDisposable
                 _activeSessionProtocol = "";
                 _activeSessionCodec = "";
                 _activeSessionSampleRateHz = 0;
-                _activeAirPlay1Keys.Clear();
             }
 
             var items = displayItems.Select(item =>
@@ -416,7 +432,7 @@ public sealed class CoreEngineHost : IDisposable
                 {
                     "Name", "IPAddress", "Model", "IsConnected", "IsConnecting", "IsFailed", "FailureMessage",
                     "IsStandby", "IsPreempted", "Volume", "IsDefaultOutput", "IsNativeStereoPair", "IsStereoPair",
-                    "PairMemberCount", "LatencyText", "ActiveCodecText", "IsPinRequested", "PinCode",
+                    "PairMemberCount", "LatencyText", "ActiveCodecText", "IsPinRequested", "PendingPinAddress",
                     "CanEditMembership", "SupportsAirPlay2"
                 });
                 result["id"] = id;
@@ -431,7 +447,10 @@ public sealed class CoreEngineHost : IDisposable
                 if (defaultEntry != null) result["IsDefaultOutput"] = Get(defaultEntry, "IsSelected");
                 result["members"] = members.Select(m =>
                 {
-                    var ms = Scalars(m, new[] { "Name", "IPAddress", "Volume", "IsConnected", "SupportsAirPlay2" });
+                    var ms = Scalars(m, new[] { "Name", "IPAddress", "Volume", "IsConnected", "SupportsAirPlay2", "IsPinRequested", "PendingPinAddress" });
+                    string memberId = "target-" + RuntimeHelpers.GetHashCode(m);
+                    ms["id"] = memberId;
+                    _targets[memberId] = m;
                     ms["PreferredBackendHintIsRaop"] = Equals(GetAny(m, "PreferredBackendHintIsRaop"), true);
                     return ms;
                 }).ToArray();
@@ -439,6 +458,8 @@ public sealed class CoreEngineHost : IDisposable
             }).ToArray();
 
             var liveIds = items.Select(i => (string)i["id"]!).ToHashSet();
+            foreach (var member in displayItems.SelectMany(item => Items(Get(item, "Members"))))
+                liveIds.Add("target-" + RuntimeHelpers.GetHashCode(member));
             foreach (var key in _targets.Keys.Where(k => !liveIds.Contains(k)).ToArray()) _targets.Remove(key);
 
             string[] logCopy;
@@ -457,7 +478,7 @@ public sealed class CoreEngineHost : IDisposable
                 kind = "snapshot",
                 revision = ++_revision,
                 scanning = _home.IsScanning,
-                masterVolume = _masterVolume,
+                masterVolume = MasterVolumeForDisplay(),
                 devices = items,
                 defaultOutputs = savedDefaults,
                 settings = Scalars(_settings, SettingNames),
@@ -491,6 +512,18 @@ public sealed class CoreEngineHost : IDisposable
         }
     }
 
+    private int MasterVolumeForDisplay()
+    {
+        if (_home.CountConnectedLogicalDevices() == 1)
+        {
+            var volumes = _home.Devices.Where(d => d.IsConnected).Select(d => d.Volume).ToArray();
+            if (volumes.Length != 0)
+                return VolumeCoordination.ClampVolume(volumes.Average());
+        }
+        // Receiver reports inform the display without changing the configured startup volume.
+        return _masterVolume;
+    }
+
     private async void Handle(JsonElement request)
     {
         int id = request.TryGetProperty("id", out var idElement) ? idElement.GetInt32() : 0;
@@ -518,15 +551,15 @@ public sealed class CoreEngineHost : IDisposable
                     Log($"启动自动连接默认音响（共 {defaults.Count} 个目标）");
                     var coordinator = new SilentStartupCoordinator(
                         () => SettingsManager.GetDefaultOutputDevices(),
-                        () => _home.Devices.ToArray(),
-                        async dev =>
+                        () => _dispatcher.Invoke(() => _home.Devices.ToArray()),
+                        dev => _dispatcher.Invoke<Task>(async () =>
                         {
                             if (!dev.IsConnected && !dev.IsConnecting && dev.ToggleConnectionCommand.CanExecute(null))
                             {
-                                PushSampleRateToBackend();
+                                PrepareConnection((object?)_home.FindNativeStereoGroup(dev) ?? dev);
                                 await dev.ToggleConnectionCommand.ExecuteAsync(null);
                             }
-                        });
+                        }));
                     var report = await coordinator.RunAsync(CancellationToken.None);
                     if (report != null && report.Kind != SilentStartupOutcomeKind.AllSucceeded)
                     {
@@ -538,6 +571,7 @@ public sealed class CoreEngineHost : IDisposable
             }
             else if (op == "setProtocol")
             {
+                _activeAirPlay1Keys.IntersectWith(_home.Devices.Where(d => d.IsConnected || d.IsConnecting).Select(DeviceKey));
                 _protocolPreference = Math.Clamp(request.GetProperty("value").GetInt32(), 0, 2);
                 ApplyProtocolPreference(Items(Get(_home, "DisplayItems")).ToArray());
                 string label = _protocolPreference switch { 1 => "AirPlay 1 (RAOP)", 2 => "AirPlay 2", _ => "自动推荐" };
@@ -622,8 +656,12 @@ public sealed class CoreEngineHost : IDisposable
                     SettingsManager.UpdateConfig(c => c.MasterVolume = vol);
                     foreach (var d in _home.Devices)
                     {
-                        if (d.IsConnected) d.Volume = vol;
+                        if (d.IsConnected || d.IsConnecting) d.ApplyVolumeFromMaster(vol);
                     }
+                    // Shell releases its edit guard when it gets the reply; publish the new value first.
+                    Snapshot();
+                    Send(new { kind = "reply", id, ok = true });
+                    return;
                 }
                 else
                 {
@@ -691,6 +729,13 @@ public sealed class CoreEngineHost : IDisposable
                 Private(_settings, "RebuildEqPresetList", false);
                 Private(_settings, "UpdateEqPresetSelectionFromGains");
             }
+            else if (op == "validateSelection")
+            {
+                ApplyProtocolPreference(Items(Get(_home, "DisplayItems")).ToArray());
+                var devices = request.GetProperty("value").EnumerateArray()
+                    .Select(id => ResolveTarget(id.GetString()!)).SelectMany(ConnectionMembers).ToArray();
+                ValidateProtocol(devices);
+            }
             else if (op == "command")
             {
                 string name = request.GetProperty("name").GetString()!;
@@ -704,48 +749,24 @@ public sealed class CoreEngineHost : IDisposable
                     object target = ResolveTarget(targetName);
                     if (name == "ToggleConnectionCommand")
                     {
-                        PushSampleRateToBackend();
-                        ApplyProtocolPreference(Items(Get(_home, "DisplayItems")).ToArray());
-                        bool targetActive = Equals(Get(target, "IsConnected"), true) || Equals(Get(target, "IsConnecting"), true);
-                        if (!targetActive && _protocolPreference == 1)
-                        {
-                            var members = Items(Get(target, "Members")).ToArray();
-                            var checkList = members.Length > 0 ? members : new[] { target };
-                            bool allSupportRaop = checkList.All(dev =>
-                            {
-                                string k = TargetKey(dev);
-                                if (string.IsNullOrEmpty(k)) k = Get(dev, "IPAddress")?.ToString() ?? "";
-                                return DeviceHasRaopCapability(dev, k);
-                            });
-                            if (!allSupportRaop)
-                                throw new InvalidOperationException("该音响不支持 AirPlay 1 (RAOP)，请在「设置 → 播放与音频」切换为自动或 AirPlay 2 模式。");
-                            foreach (var dev in checkList)
-                            {
-                                string k = TargetKey(dev);
-                                if (string.IsNullOrEmpty(k)) k = Get(dev, "IPAddress")?.ToString() ?? "";
-                                if (!string.IsNullOrEmpty(k)) _activeAirPlay1Keys.Add(k);
-                            }
-                            ApplyProtocolPreference(Items(Get(_home, "DisplayItems")).ToArray());
-                        }
-                        else if (!targetActive && _protocolPreference == 2)
-                        {
-                            var members = Items(Get(target, "Members")).ToArray();
-                            var checkList = members.Length > 0 ? members : new[] { target };
-                            bool allSupportAp2 = checkList.All(dev =>
-                            {
-                                string k = TargetKey(dev);
-                                return _nativeSupportsAirPlay2.TryGetValue(k, out bool n) ? n : Equals(Get(dev, "SupportsAirPlay2"), true);
-                            });
-                            if (!allSupportAp2)
-                                throw new InvalidOperationException("该音响仅支持 AirPlay 1，请在「设置 → 播放与音频」切换为自动或 AirPlay 1 模式。");
-                        }
+                        PrepareConnection(target);
                     }
 
                     var command = Get(target, name) as ICommand ?? throw new InvalidOperationException("当前命令不可用");
+                    string? pinAddress = null;
+                    if (name is "SubmitPinCommand" or "CancelPinCommand")
+                    {
+                        pinAddress = Get(target, "PendingPinAddress") as string;
+                        if (request.TryGetProperty("value", out var expectedIp) && expectedIp.ValueKind == JsonValueKind.String &&
+                            (pinAddress != expectedIp.GetString() || !Equals(Get(target, "IsPinRequested"), true)))
+                            throw new InvalidOperationException("配对请求已变化，请重新输入配对码。");
+                    }
                     if (!command.CanExecute(null)) throw new InvalidOperationException("当前状态下不可执行");
                     var asyncMethod = command.GetType().GetMethod("ExecuteAsync", new[] { typeof(object) });
                     if (asyncMethod != null) await (Task)asyncMethod.Invoke(command, new object?[] { null })!;
                     else command.Execute(null);
+                    if (name == "SubmitPinCommand" && Equals(Get(target, "IsPinRequested"), true) && Equals(Get(target, "PendingPinAddress"), pinAddress))
+                        throw new InvalidOperationException("未能提交配对码，请重试。");
                 }
             }
             else if (op != "snapshot")
@@ -801,12 +822,47 @@ public sealed class CoreEngineHost : IDisposable
         catch { }
     }
 
+    private static object[] ConnectionMembers(object target)
+    {
+        var members = Items(Get(target, "Members")).ToArray();
+        return members.Length == 0 ? new[] { target } : members;
+    }
+
+    private static string DeviceKey(object dev)
+    {
+        string key = TargetKey(dev);
+        return string.IsNullOrEmpty(key) ? Get(dev, "IPAddress")?.ToString() ?? "" : key;
+    }
+
+    private void ValidateProtocol(object[] devices)
+    {
+        if (_protocolPreference == 1 && devices.Any(d => !DeviceHasRaopCapability(d, DeviceKey(d))))
+            throw new InvalidOperationException("所选音响不支持 AirPlay 1 (RAOP)。请切换为自动或 AirPlay 2 模式。");
+        if (_protocolPreference == 2 && devices.Any(d => !_nativeSupportsAirPlay2.GetValueOrDefault(DeviceKey(d), Equals(Get(d, "SupportsAirPlay2"), true))))
+            throw new InvalidOperationException("所选音响仅支持 AirPlay 1。请切换为自动或 AirPlay 1 模式。");
+        var protocols = devices.Select(d => _protocolPreference == 2 || (_protocolPreference == 0 && Equals(Get(d, "SupportsAirPlay2"), true)))
+            .Concat(_home.Devices.Where(d => d.IsConnected || d.IsConnecting).Select(d => d.SupportsAirPlay2));
+        if (protocols.Distinct().Count() > 1)
+            throw new InvalidOperationException("同一播放会话不能混用 AirPlay 1 (RAOP) 与 AirPlay 2。请选择使用同一协议的音响。");
+    }
+
+    private void PrepareConnection(object target)
+    {
+        if (Equals(Get(target, "IsConnected"), true) || Equals(Get(target, "IsConnecting"), true)) return;
+        ApplyProtocolPreference(Items(Get(_home, "DisplayItems")).ToArray());
+        var devices = ConnectionMembers(target);
+        ValidateProtocol(devices);
+        if (_protocolPreference == 1)
+            foreach (var dev in devices) _activeAirPlay1Keys.Add(DeviceKey(dev));
+        PushSampleRateToBackend();
+    }
+
     private bool DeviceHasRaopCapability(object dev, string key)
     {
         // HomePod / HomePod mini (AudioAccessory*) only accept encrypted AirPlay 2;
         // their _raop._tcp advertisement is AirPlay 2 HAP-encrypted, never classic unencrypted AirPlay 1.
         string model = GetAny(dev, "Model")?.ToString()?.Trim() ?? "";
-        if (model.StartsWith("AudioAccessory", StringComparison.OrdinalIgnoreCase))
+        if (model.StartsWith("AudioAccessory", StringComparison.OrdinalIgnoreCase) || model.StartsWith("AppleTV", StringComparison.OrdinalIgnoreCase))
             return false;
         if (Equals(GetAny(dev, "HasRaopDiscoveryRecord"), true)) return true;
         if (!string.IsNullOrWhiteSpace(GetAny(dev, "RaopInstanceName")?.ToString())) return true;
@@ -864,7 +920,7 @@ public sealed class CoreEngineHost : IDisposable
             }
 
             bool isActive = Equals(Get(dev, "IsConnected"), true) || Equals(Get(dev, "IsConnecting"), true);
-            if (!isActive) _activeAirPlay1Keys.Remove(key);
+            if (!isActive && _protocolPreference != 1) _activeAirPlay1Keys.Remove(key);
 
             if (_protocolPreference == 1)
             {

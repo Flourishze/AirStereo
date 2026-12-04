@@ -338,6 +338,10 @@ async fn try_transient_pair_setup(
 }
 
 impl AirPlay2Connection {
+    pub fn dacp_peer(&self) -> (&str, &str) {
+        (&self.session.active_remote, &self.session.dacp_id)
+    }
+
     fn finalize_encrypted(
         device: DeviceDescriptor,
         ip: IpAddr,
@@ -825,22 +829,22 @@ impl AirPlay2Connection {
         let uri = self.session.session_uri.clone();
         let req = RtspRequest::new("SET_PARAMETER", &uri)
             .body("text/parameters", format!("volume: {db:.6}\r\n").into_bytes());
-        let _ = self.session.request(req).await?;
-        Ok(())
+        crate::check_volume_status(self.session.request(req).await?.status_code)
     }
 
     pub async fn get_volume_percent(&mut self) -> Result<Option<i32>> {
         let uri = self.session.session_uri.clone();
         let req = RtspRequest::new("GET_PARAMETER", &uri)
             .body("text/parameters", b"volume\r\n".to_vec());
-        let resp = self.session.request(req).await?;
+        let resp = self.session.request_with_timeout(req, Duration::from_millis(1500)).await?;
         if resp.status_code != 200 {
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&resp.body);
         for line in text.lines() {
-            if let Some(val) = line.strip_prefix("volume:") {
+            if let Some((_, val)) = line.split_once(':').filter(|(key, _)| key.trim().eq_ignore_ascii_case("volume")) {
                 if let Ok(db) = val.trim().parse::<f32>() {
+                    if !(-144.0..=0.0).contains(&db) { continue; }
                     let pct = if db <= -140.0 {
                         0
                     } else {

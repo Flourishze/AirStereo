@@ -1,12 +1,14 @@
-# AirStereo 使用与发布入口
+# AirStereo2 使用与发布 / Documentation and releases
 
 - [中文介绍、安装与使用](../README.md)
 - [English documentation](../README.en.md)
-- [1.1.2 更新说明](releases/v1.1.2.md)
-- [完整更新记录](../CHANGELOG.md)
-- [构建与打包](BUILD.md)
-- [MSIX 商店提交包](MSIX.md)
-- [功能与界面验收清单](TESTING.md)
-- [MIT 许可证](../LICENSE)
+- [1.1.3 更新说明 / Release notes](releases/v1.1.3.md)
+- [完整更新记录 / Changelog](../CHANGELOG.md)
+- [构建与打包 / Build and package](BUILD.md)
+- [MSIX 商店提交包 / Store submission package](MSIX.md)
+- [功能与界面验收清单 / Testing checklist](TESTING.md)
+- [MIT 许可证 / MIT License](../LICENSE)
 
-当前独立安装版 1.1.2 提供 MSI 与 SHA-256 校验文件。独立版使用 GitHub Releases 更新；商店版由 Microsoft Store 管理更新。历史发布说明保留在 `releases/`。
+[GitHub Release `v1.1.3`](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.3) 提供 Windows x64 MSI（52.15 MB）与 SHA-256 校验文件。独立版通过 GitHub Releases 更新；商店版由 Microsoft Store 管理更新。历史发布说明见 `releases/`。
+
+[GitHub Release `v1.1.3`](https://github.com/Flourishze/AirStereo/releases/tag/v1.1.3) provides the Windows x64 MSI (52.15 MB) and its SHA-256 checksum. The standalone edition updates through GitHub Releases; the Store edition updates through Microsoft Store. Previous release notes are in `releases/`.

@@ -218,6 +218,8 @@ public class DeviceViewModel : ObservableObject, IDisposable
 	[NotifyPropertyChangedFor("DockStatusText")]
 	[NotifyPropertyChangedFor("DockAccessibleLabel")]
 	private bool _isPinRequested;
+	private readonly List<string> _pendingPinAddresses = new();
+	public string PendingPinAddress => _pendingPinAddresses.FirstOrDefault() ?? IPAddress;
 
 	[ObservableProperty]
 	private string _pinCode = "";
@@ -1459,6 +1461,7 @@ public class DeviceViewModel : ObservableObject, IDisposable
 				this.OnPropertyChanging(__KnownINotifyPropertyChangingArgs.DockStatusText);
 				this.OnPropertyChanging(__KnownINotifyPropertyChangingArgs.DockAccessibleLabel);
 				_isPinRequested = value;
+				if (!value) _pendingPinAddresses.Clear();
 				this.OnPropertyChanged(__KnownINotifyPropertyChangedArgs.IsPinRequested);
 				this.OnPropertyChanged(__KnownINotifyPropertyChangedArgs.DockStatus);
 				this.OnPropertyChanged(__KnownINotifyPropertyChangedArgs.DockStatusText);
@@ -2127,10 +2130,6 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		AirPlayStreamer.Instance.EnsureStarted();
 		AirPlayStreamer.Instance.EventReceived -= OnBackendEvent;
 		AirPlayStreamer.Instance.EventReceived += OnBackendEvent;
-		if (!preserveReceiverVolume)
-		{
-			SetVolumeForTargets((int)Volume);
-		}
 		StartConnectTimeout();
 		return true;
 	}
@@ -2209,11 +2208,12 @@ public class DeviceViewModel : ObservableObject, IDisposable
 	[RelayCommand]
 	private void SubmitPin()
 	{
-		if (!string.IsNullOrWhiteSpace(PinCode))
+		if (IsPinRequested && AirPlayStreamer.Instance.SetPin(PendingPinAddress, PinCode))
 		{
-			AirPlayStreamer.Instance.SetPin(IPAddress, PinCode);
-			IsPinRequested = false;
+			_pendingPinAddresses.Remove(PendingPinAddress);
+			IsPinRequested = _pendingPinAddresses.Count != 0;
 			PinCode = "";
+			if (IsPinRequested) return;
 			IsConnecting = true;
 			StartConnectTimeout();
 		}
@@ -2264,7 +2264,7 @@ public class DeviceViewModel : ObservableObject, IDisposable
 			{
 				return;
 			}
-			if (tuple.HasValue)
+			if (tuple.HasValue && !string.IsNullOrEmpty(tuple.Value.Item1))
 			{
 				(string, bool) valueOrDefault = tuple.GetValueOrDefault();
 				foreach (DeviceViewModel member in targets)
@@ -2317,7 +2317,7 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		{
 			LocalizationManager instance = LocalizationManager.Instance;
 			(string, bool)? tuple = await AppDialogService.Instance.PromptPasswordAsync(instance.GetString("Device_PasswordTitle", "AirPlay Password"), instance.Format("Device_PasswordPrompt", "\"{0}\" is protected by an AirPlay password. Enter the password set for this speaker in the Home app.", Name), instance.GetString("Device_PasswordRemember", "Remember on this PC"), rememberByDefault: true, instance.GetString("Device_PasswordConnect", "Connect")).ConfigureAwait(continueOnCapturedContext: true);
-			if (!_disposed && tuple.HasValue)
+			if (!_disposed && tuple.HasValue && !string.IsNullOrEmpty(tuple.Value.Item1))
 			{
 				(string, bool) valueOrDefault = tuple.GetValueOrDefault();
 				if (valueOrDefault.Item2)
@@ -2355,10 +2355,18 @@ public class DeviceViewModel : ObservableObject, IDisposable
 	[RelayCommand]
 	private void CancelPin()
 	{
+		if (_pendingPinAddresses.Count > 0)
+		{
+			string ip = PendingPinAddress;
+			AirPlayStreamer.Instance.RemoveDevice(ip);
+			_pendingPinAddresses.Remove(ip);
+			PinCode = "";
+			if (_pendingPinAddresses.Count != 0) return;
+		}
+		else RemoveThisDeviceFromBackend();
 		StopConnectTimeout();
 		IsPinRequested = false;
 		PinCode = "";
-		RemoveThisDeviceFromBackend();
 		AirPlayStreamer.Instance.EventReceived -= OnBackendEvent;
 		IsConnected = false;
 		IsConnecting = false;
@@ -2447,11 +2455,6 @@ public class DeviceViewModel : ObservableObject, IDisposable
 			ClearFailure();
 			bool anotherOutputActive = home.Devices.Any((DeviceViewModel device) => device != this && (device.IsConnected || device.IsConnecting));
 			_preserveReceiverVolumeOnConnect = VolumeCoordination.ShouldPreserveReceiverVolumeOnConnect(IsHomePodFamily, anotherOutputActive, ConnectTargetAddresses().Count);
-			if (Volume <= 0.0)
-			{
-				DeviceConfig deviceConfig = SettingsManager.GetDeviceConfig(IPAddress);
-				Volume = ((deviceConfig.Volume > 0.0) ? deviceConfig.Volume : ((double)Math.Max(35, SettingsManager.ReadConfig((AppConfig config) => config.MasterVolume))));
-			}
 			if (!_preserveReceiverVolumeOnConnect)
 			{
 				ApplyVolumeFromMaster(SettingsManager.ReadConfig((AppConfig config) => config.MasterVolume));
@@ -2464,10 +2467,6 @@ public class DeviceViewModel : ObservableObject, IDisposable
 				AirPlayStreamer.Instance.EventReceived -= OnBackendEvent;
 				AirPlayStreamer.Instance.EventReceived += OnBackendEvent;
 				ApplyRememberedEqForThisDevice();
-				if (!_preserveReceiverVolumeOnConnect)
-				{
-					SetVolumeForTargets((int)Volume);
-				}
 				List<CalibrationDeviceIdentity> playbackProfile2 = (from device in home.Devices.Where((DeviceViewModel device) => device == this || device.IsConnected || device.IsConnecting).Distinct()
 					select new CalibrationDeviceIdentity(device.StableId, device.Name, device.Model, device.SupportsAirPlay2)).ToList();
 				AirPlayStreamer.Instance.SetPlaybackProfile(playbackProfile2);
@@ -2600,11 +2599,12 @@ public class DeviceViewModel : ObservableObject, IDisposable
 			}
 			BeginInvokeOnUi(delegate
 			{
-				ApplyVolumeFromReceiver(receiverVolume);
-				if (IsConnected)
+				if (_disposed || (!IsConnected && !(IsConnecting && _preserveReceiverVolumeOnConnect)))
 				{
-					NotifyMasterOfLocalVolumeForDisplay();
+					return;
 				}
+				ApplyVolumeFromReceiver(receiverVolume);
+				NotifyMasterOfLocalVolumeForDisplay();
 			});
 			break;
 		}
@@ -2614,6 +2614,8 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		case DeviceEventRoute.Connection:
 			BeginInvokeOnUi(delegate
 			{
+				if (evt.Is("Auth", "PIN_REQUIRED") && evt.GetString("ip") is string ip && !_pendingPinAddresses.Contains(ip))
+					_pendingPinAddresses.Add(ip);
 				DeviceTransition deviceTransition = DeviceConnectionMachine.Apply(ConnectionState(), evt, SilentStartupContext.SuppressUiDialogs);
 				if (deviceTransition != null)
 				{
@@ -2966,8 +2968,12 @@ public class DeviceViewModel : ObservableObject, IDisposable
 		}
 	}
 
-	private void ApplyVolumeFromMaster(int volume)
+	internal void ApplyVolumeFromMaster(int volume)
 	{
+		if (IsConnecting && _preserveReceiverVolumeOnConnect)
+		{
+			return;
+		}
 		int num = VolumeCoordination.ClampVolume(volume);
 		_suppressVolumeSideEffects = true;
 		try
@@ -3000,10 +3006,6 @@ public class DeviceViewModel : ObservableObject, IDisposable
 			if (Math.Abs(Volume - (double)num) > 0.01)
 			{
 				Volume = num;
-			}
-			else
-			{
-				SettingsManager.SetDeviceConfig(IPAddress, num);
 			}
 		}
 		finally

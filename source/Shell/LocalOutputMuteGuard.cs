@@ -21,7 +21,9 @@ internal sealed class LocalOutputMuteGuard : IDisposable
     private bool polling;
     private bool muteGuarding;
     private bool syncVolumeActive;
-    private bool? preStreamMuted;
+    private string? endpointId;
+    private readonly Dictionary<string, bool> originalMute = new(
+        UiPreferences.Read("localMuteEndpoints", new Dictionary<string, bool>()) ?? new(), StringComparer.OrdinalIgnoreCase);
     private float lastVolumeScalar = -1f;
     private int lastSyncedPercent = -1;
     private DateTime? pendingRemuteAtUtc;
@@ -46,39 +48,20 @@ internal sealed class LocalOutputMuteGuard : IDisposable
 
         syncVolumeActive = wantSync;
 
-        if (wantMute && !muteGuarding)
-        {
-            muteGuarding = true;
-            pendingRemuteAtUtc = null;
-            if (TryReadState(out bool currentlyMuted, out float volume))
-            {
-                preStreamMuted = currentlyMuted;
-                lastVolumeScalar = volume;
-                if (!currentlyMuted)
-                    TrySetMute(true);
-            }
-            else
-            {
-                preStreamMuted = null;
-            }
-        }
-        else if (!wantMute && muteGuarding)
-        {
-            ReleaseMute();
-        }
+        muteGuarding = wantMute;
+        RestoreExcept(wantMute ? endpointId : null);
 
         if (wantPoll && !polling)
         {
             polling = true;
-            if (lastVolumeScalar < 0f && TryReadState(out _, out float volume))
-                lastVolumeScalar = volume;
-            lastSyncedPercent = lastVolumeScalar >= 0f ? (int)Math.Round(Math.Clamp(lastVolumeScalar, 0f, 1f) * 100f) : -1;
+            Poll();
             pollTimer.Start();
         }
         else if (!wantPoll && polling)
         {
             pollTimer.Stop();
             polling = false;
+            endpointId = null;
             lastVolumeScalar = -1f;
             lastSyncedPercent = -1;
             pendingRemuteAtUtc = null;
@@ -88,7 +71,33 @@ internal sealed class LocalOutputMuteGuard : IDisposable
     private void Poll()
     {
         if (disposed || !polling) return;
-        if (!TryReadState(out bool isMuted, out float volume)) return;
+        if (!TryReadState(out string id, out bool isMuted, out float volume))
+        {
+            endpointId = null;
+            return;
+        }
+        ObserveEndpoint(id, isMuted, volume);
+    }
+
+    private void ObserveEndpoint(string id, bool isMuted, float volume)
+    {
+        bool switched = !string.Equals(id, endpointId, StringComparison.OrdinalIgnoreCase);
+        if (switched)
+        {
+            endpointId = id;
+            RestoreExcept(id);
+            pendingRemuteAtUtc = null;
+            lastVolumeScalar = volume;
+            lastSyncedPercent = (int)Math.Round(volume * 100f);
+        }
+        if (muteGuarding && !originalMute.ContainsKey(id))
+        {
+            originalMute.Add(id, isMuted);
+            try { UiPreferences.Set("localMuteEndpoints", originalMute); }
+            catch { originalMute.Remove(id); return; }
+            if (!isMuted) TrySetMute(id, true);
+        }
+        if (switched) return;
 
         bool volumeMoved = lastVolumeScalar >= 0f && Math.Abs(volume - lastVolumeScalar) > 0.005f;
         if (volumeMoved)
@@ -118,7 +127,7 @@ internal sealed class LocalOutputMuteGuard : IDisposable
             }
             else if (DateTime.UtcNow >= pendingRemuteAtUtc.Value)
             {
-                TrySetMute(true);
+                TrySetMute(id, true);
                 pendingRemuteAtUtc = null;
             }
         }
@@ -128,13 +137,16 @@ internal sealed class LocalOutputMuteGuard : IDisposable
         }
     }
 
-    private void ReleaseMute()
+    private void RestoreExcept(string? keep)
     {
-        muteGuarding = false;
-        pendingRemuteAtUtc = null;
-        if (preStreamMuted == false)
-            TrySetMute(false);
-        preStreamMuted = null;
+        bool restored = false;
+        foreach (var lease in originalMute.ToArray())
+            if (!string.Equals(lease.Key, keep, StringComparison.OrdinalIgnoreCase) && TrySetMute(lease.Key, lease.Value))
+                restored |= originalMute.Remove(lease.Key);
+        if (restored) {
+            try { UiPreferences.Set("localMuteEndpoints", originalMute); }
+            catch (Exception ex) { UiPreferences.Record(ex.Message); }
+        }
     }
 
     public void Dispose()
@@ -144,14 +156,15 @@ internal sealed class LocalOutputMuteGuard : IDisposable
         pollTimer.Stop();
         polling = false;
         syncVolumeActive = false;
-        if (muteGuarding) ReleaseMute();
+        RestoreExcept(null);
         lastVolumeScalar = -1f;
         lastSyncedPercent = -1;
         SystemVolumeChanged = null;
     }
 
-    private static bool TryReadState(out bool muted, out float volume)
+    private static bool TryReadState(out string id, out bool muted, out float volume)
     {
+        id = "";
         muted = false;
         volume = -1f;
         object? enumeratorObj = null;
@@ -164,6 +177,7 @@ internal sealed class LocalOutputMuteGuard : IDisposable
             enumeratorObj = Activator.CreateInstance(type);
             if (enumeratorObj is not IMMDeviceEnumerator enumerator) return false;
             if (enumerator.GetDefaultAudioEndpoint(ERender, EMultimedia, out device) != 0 || device == null) return false;
+            if (device.GetId(out id) != 0 || string.IsNullOrEmpty(id)) return false;
             Guid iid = IidAudioEndpointVolume;
             if (device.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out volumeObj) != 0 || volumeObj is not IAudioEndpointVolume ep) return false;
             if (ep.GetMute(out bool m) != 0) return false;
@@ -181,7 +195,7 @@ internal sealed class LocalOutputMuteGuard : IDisposable
         }
     }
 
-    private static bool TrySetMute(bool mute)
+    private static bool TrySetMute(string id, bool mute)
     {
         object? enumeratorObj = null;
         IMMDevice? device = null;
@@ -192,7 +206,7 @@ internal sealed class LocalOutputMuteGuard : IDisposable
             if (type == null) return false;
             enumeratorObj = Activator.CreateInstance(type);
             if (enumeratorObj is not IMMDeviceEnumerator enumerator) return false;
-            if (enumerator.GetDefaultAudioEndpoint(ERender, EMultimedia, out device) != 0 || device == null) return false;
+            if (enumerator.GetDevice(id, out device) != 0 || device == null) return false;
             Guid iid = IidAudioEndpointVolume;
             if (device.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out volumeObj) != 0 || volumeObj is not IAudioEndpointVolume ep) return false;
             Guid ctx = EventContext;
@@ -212,12 +226,15 @@ internal sealed class LocalOutputMuteGuard : IDisposable
     {
         [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
         [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int OpenPropertyStore(uint access, out IntPtr store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
 
     [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

@@ -186,7 +186,7 @@ public class DeviceGroupViewModel : ObservableObject, IDisposable
 		}
 	});
 
-	public bool IsStandby => false;
+	public bool IsStandby => Members.Any(m => m.IsConnected) && Members.Where(m => m.IsConnected).All(m => m.IsStandby);
 
 	public string LatencyText
 	{
@@ -789,6 +789,7 @@ public class DeviceGroupViewModel : ObservableObject, IDisposable
 				IsExpanded = true;
 			}
 		}
+		if (e.PropertyName is "IsStandby" or "IsConnected") this.OnPropertyChanged(nameof(IsStandby));
 		switch (e.PropertyName)
 		{
 		case "IsConnected":

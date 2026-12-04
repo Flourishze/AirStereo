@@ -758,11 +758,22 @@ internal sealed class SettingsWindow : Window
             }
             WinUiLanguage.Message(status, "AirStereo2 {0} 安装包 SHA-256 校验通过，等待确认安装。", target.RemoteVersion);
 
+            const string deleteAfterInstallPreference = "deleteUpdateMsiAfterInstall";
+            var deleteInstaller = new CheckBox {
+                Content = WinUiLanguage.T("安装完成后删除安装包"),
+                IsChecked = UiPreferences.Read(deleteAfterInstallPreference, true)
+            };
             var confirm = new ContentDialog {
                 Title = string.Format(WinUiLanguage.T("准备更新到 AirStereo2 {0}"), target.RemoteVersion),
-                Content = new TextBlock {
-                    Text = WinUiLanguage.T("新版安装包已下载并通过 SHA-256 完整性校验。\n点击“开始安装”将启动安装向导，自动关闭当前实例并覆盖升级到原目录。"),
-                    TextWrapping = TextWrapping.Wrap
+                Content = new StackPanel {
+                    Spacing = 12,
+                    Children = {
+                        new TextBlock {
+                            Text = WinUiLanguage.T("新版安装包已下载并通过 SHA-256 完整性校验。\n点击“开始安装”将启动安装向导，自动关闭当前实例并覆盖升级到原目录。"),
+                            TextWrapping = TextWrapping.Wrap
+                        },
+                        deleteInstaller
+                    }
                 },
                 PrimaryButtonText = WinUiLanguage.T("开始安装"),
                 CloseButtonText = WinUiLanguage.T("稍后"),
@@ -770,6 +781,12 @@ internal sealed class SettingsWindow : Window
                 XamlRoot = view.XamlRoot
             };
             if (await UiDialogs.Show(confirm) == ContentDialogResult.Primary) {
+                bool deleteAfterInstall = deleteInstaller.IsChecked == true;
+                UiPreferences.Set(deleteAfterInstallPreference, deleteAfterInstall);
+                if (deleteAfterInstall)
+                    InAppUpdater.SchedulePostInstallCleanup(msiPath, target.RemoteVersion);
+                else
+                    InAppUpdater.ClearPostInstallCleanup();
                 InAppUpdater.LaunchMsiUpgrade(msiPath);
                 WinUiLanguage.SetText(status, "已启动安装向导，请按提示完成升级。");
             }

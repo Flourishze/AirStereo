@@ -3911,11 +3911,6 @@ public class SettingsViewModel : ObservableObject, IRecipient<EqDeviceMemoryAppl
 		{
 			config.SendNowPlayingMetadata = value;
 		});
-		if (value)
-		{
-			WindowsMediaSessionService.Instance.ResetTrackCache();
-			WindowsMediaSessionService.Instance.SchedulePoll();
-		}
 	}
 
 	[GeneratedCode("CommunityToolkit.Mvvm.SourceGenerators.ObservablePropertyGenerator", "8.4.0.0")]

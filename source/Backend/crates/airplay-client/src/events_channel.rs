@@ -32,16 +32,20 @@ pub fn normalize_volume_percent(v: f32) -> u8 {
 }
 
 /// Parse hardware volume from binary plist (`volume` or `params.volume`) or plain-text `volume: <f32>`.
+fn checked_volume(v: f32) -> Option<u8> {
+    (-144.0..=100.0).contains(&v).then(|| normalize_volume_percent(v))
+}
+
 pub fn parse_event_volume(body: &[u8]) -> Option<u8> {
     if body.starts_with(b"bplist00") {
         if let Ok(val) = Value::from_reader(Cursor::new(body)) {
             if let Some(dict) = val.as_dictionary() {
                 if let Some(v) = dict.get("volume").and_then(plist_as_f32) {
-                    return Some(normalize_volume_percent(v));
+                    return checked_volume(v);
                 }
                 if let Some(params) = dict.get("params").and_then(|p| p.as_dictionary()) {
                     if let Some(v) = params.get("volume").and_then(plist_as_f32) {
-                        return Some(normalize_volume_percent(v));
+                        return checked_volume(v);
                     }
                 }
             }
@@ -53,7 +57,7 @@ pub fn parse_event_volume(body: &[u8]) -> Option<u8> {
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("volume") {
                 if let Ok(fv) = v.trim().parse::<f32>() {
-                    return Some(normalize_volume_percent(fv));
+                    return checked_volume(fv);
                 }
             }
         }
@@ -187,5 +191,14 @@ mod tests {
             parse_event_remote_command("POST /command?command=pause RTSP/1.0", b""),
             Some("PAUSE")
         );
+    }
+
+    #[test]
+    fn malformed_volume_is_ignored() {
+        for value in ["NaN", "inf", "-inf", "101", "-145", "bad"] {
+            assert_eq!(parse_event_volume(format!("Volume: {value}").as_bytes()), None);
+        }
+        assert_eq!(parse_event_volume(b"VOLUME: -144"), Some(0));
+        assert_eq!(parse_event_volume(b"Volume: 0.0"), Some(100));
     }
 }

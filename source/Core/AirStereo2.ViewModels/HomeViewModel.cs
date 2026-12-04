@@ -1191,7 +1191,10 @@ public class HomeViewModel : ObservableObject, IDisposable
 
 	internal static (DeviceViewModel Row, bool Created) UpsertDeviceCore(IList<DeviceViewModel> devices, DiscoveredDeviceInfo info)
 	{
-		DeviceViewModel deviceViewModel = devices.FirstOrDefault((DeviceViewModel d) => ShouldFoldByStableId(d.StableId, info.StableId)) ?? devices.FirstOrDefault((DeviceViewModel d) => MatchesDiscoveryInstance(d, info)) ?? devices.FirstOrDefault((DeviceViewModel d) => IsComplementaryServiceRecord(d, info));
+		var fallback = devices.Where(d => !AirPlayDeviceIdentity.IsDeviceScoped(d.StableId) || !AirPlayDeviceIdentity.IsDeviceScoped(info.StableId));
+		DeviceViewModel deviceViewModel = devices.FirstOrDefault(d => ShouldFoldByStableId(d.StableId, info.StableId))
+			?? fallback.FirstOrDefault(d => MatchesDiscoveryInstance(d, info))
+			?? fallback.FirstOrDefault(d => IsComplementaryServiceRecord(d, info));
 		if (deviceViewModel != null)
 		{
 			bool allowEndpointUpdate = !string.Equals(deviceViewModel.IPAddress, info.IPAddress, StringComparison.OrdinalIgnoreCase) && !deviceViewModel.IsConnected && !deviceViewModel.IsConnecting;

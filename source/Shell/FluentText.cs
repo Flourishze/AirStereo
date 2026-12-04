@@ -75,6 +75,7 @@ internal static class FluentText
         ["AirStereo2 {0} 安装包 SHA-256 校验通过，等待确认安装。"] = "AirStereo2 {0} verified via SHA-256. Waiting for install confirmation.",
         ["准备更新到 AirStereo2 {0}"] = "Ready to update to AirStereo2 {0}",
         ["新版安装包已下载并通过 SHA-256 完整性校验。\n点击“开始安装”将启动安装向导，自动关闭当前实例并覆盖升级到原目录。"] = "The new installer has been downloaded and verified via SHA-256.\nClick Install now to launch the setup wizard, close the running app, and upgrade in place.",
+        ["安装完成后删除安装包"] = "Delete installer after installation",
         ["开始安装"] = "Install now",
         ["稍后"] = "Later",
         ["已启动安装向导，请按提示完成升级。"] = "Setup wizard launched. Follow the prompts to complete the upgrade.",

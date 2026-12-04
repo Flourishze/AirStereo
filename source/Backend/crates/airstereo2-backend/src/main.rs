@@ -3,7 +3,7 @@ mod commands;
 mod events;
 mod resolver;
 
-use airplay_audio::{AudioStreamer, StreamerHealthSnapshot, TimingAnchor};
+use airplay_audio::{AudioStreamer, RtpTarget, StreamerHealthSnapshot, TimingAnchor};
 use airplay_client::{
     probe_receiver_info, AirPlay2Connection, ConnectOutcome, DacpServer, PendingPinSession,
     RaopConnection, ReceiverEvent,
@@ -558,14 +558,80 @@ impl AutoResyncPolicy {
     }
 }
 
+fn command_log_summary(line: &str) -> Option<&str> {
+    match line.split_whitespace().next()? {
+        "DEVICE_HINT" | "NOW_PLAYING" => None,
+        "PASSWORD" => Some("PASSWORD <redacted>"),
+        "PIN" => Some("PIN <redacted>"),
+        _ => Some(line.trim()),
+    }
+}
+
+fn cancel_codec_target(pending: &mut Option<Vec<FrontendEndpointSelection>>, ip: &str) {
+    if let Some(eps) = pending {
+        eps.retain(|ep| ep.ip != ip);
+        if eps.is_empty() { *pending = None; }
+    }
+}
+
+async fn network_report(targets: Vec<(String, u16)>) -> serde_json::Value {
+    let start = Instant::now();
+    let checked = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut probes = tokio::task::JoinSet::new();
+    for (ip, port) in targets {
+        probes.spawn(async move {
+            let reachable = match ip.parse::<IpAddr>() {
+                Ok(addr) => matches!(tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect((addr, port))).await, Ok(Ok(_))),
+                Err(_) => false,
+            };
+            (ip, port, reachable)
+        });
+    }
+    let mut findings = Vec::new();
+    let mut receivers = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        if let Ok((ip, port, reachable)) = result {
+            receivers.push(json!({"ip": ip, "port": port, "reachable": reachable}));
+            if !reachable { findings.push(json!({"code":"receiver_tcp_unreachable", "severity":"error", "receiver":ip})); }
+        }
+    }
+    json!({"status": if receivers.is_empty() { "no_targets" } else if findings.is_empty() { "ok" } else { "error" },
+        "checked_unix_ms": checked.as_millis() as u64, "duration_ms": start.elapsed().as_millis() as u64,
+        "findings": findings, "receivers": receivers, "firewall": {"program": std::env::current_exe().ok()} })
+}
+
+struct VolumePoll {
+    next: Instant,
+    failures: u32,
+    pending: bool,
+    revision: u64,
+}
+
+impl Default for VolumePoll {
+    fn default() -> Self { Self { next: Instant::now(), failures: 0, pending: false, revision: 0 } }
+}
+
+impl VolumePoll {
+    fn completed(&mut self, success: bool) {
+        self.pending = false;
+        self.failures = if success { 0 } else { (self.failures + 1).min(6) };
+        self.next = Instant::now() + Duration::from_secs(if success { 0 } else { 2 << self.failures });
+    }
+}
+
 struct ActiveSession {
+    in_standby_emitted: bool,
+    dacp: Option<DacpServer>,
+    targets: Vec<RtpTarget>,
+    published_volume: HashMap<IpAddr, i32>,
+    polls: HashMap<IpAddr, VolumePoll>,
     id: u64,
     playout_ms: u32,
     actual_codec: AudioCodec,
     actual_sr: SampleRate,
     profile: String,
     endpoints: Vec<FrontendEndpointSelection>,
-    ap2_conns: HashMap<IpAddr, AirPlay2Connection>,
+    ap2_conns: HashMap<IpAddr, Arc<tokio::sync::Mutex<AirPlay2Connection>>>,
     raop_conns: HashMap<IpAddr, RaopConnection>,
     ptp: Option<PtpMasterServer>,
     ntp: Option<NtpTimingServer>,
@@ -575,7 +641,30 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
+    fn publish_volume(&mut self, emitter: &EventEmitter, ip: IpAddr, pct: i32) {
+        if self.published_volume.insert(ip, pct) != Some(pct) {
+            emitter.volume_current(&ip.to_string(), pct);
+        }
+    }
+
+    fn remove_target(&mut self, ip: IpAddr) {
+        if let Some(server) = &mut self.dacp { server.unregister_peer(ip); }
+        self.published_volume.remove(&ip);
+        self.polls.remove(&ip);
+        self.targets.retain(|t| t.data_addr.ip() != ip);
+        if let Some(s) = &self.streamer { s.update_targets(self.targets.clone()); }
+    }
+
+    fn clear_receivers(&mut self) {
+        self.in_standby_emitted = false;
+        if let Some(server) = &mut self.dacp { server.clear_peers(); }
+        self.targets.clear();
+        self.polls.clear();
+        self.published_volume.clear();
+    }
+
     async fn stop_all(&mut self) {
+        self.clear_receivers();
         self.pcm_tx = None;
         if let Some(mut c) = self.capture.take() {
             c.stop();
@@ -583,8 +672,8 @@ impl ActiveSession {
         if let Some(mut s) = self.streamer.take() {
             s.stop();
         }
-        for (_, mut conn) in self.ap2_conns.drain() {
-            let _ = conn.teardown().await;
+        for (_, conn) in self.ap2_conns.drain() {
+            let _ = conn.lock().await.teardown().await;
         }
         for (_, mut conn) in self.raop_conns.drain() {
             let _ = conn.teardown().await;
@@ -599,7 +688,8 @@ impl ActiveSession {
 
     /// Stop local audio/clock/event tasks immediately without sending network TEARDOWN
     /// (used when TCP reachability has already failed or peer preempted the socket).
-    fn stop_all_local(&mut self) {
+    async fn stop_all_local(&mut self) {
+        self.clear_receivers();
         self.pcm_tx = None;
         if let Some(mut c) = self.capture.take() {
             c.stop();
@@ -607,8 +697,8 @@ impl ActiveSession {
         if let Some(mut s) = self.streamer.take() {
             s.stop();
         }
-        for (_, mut conn) in self.ap2_conns.drain() {
-            conn.stop_event_channel();
+        for (_, conn) in self.ap2_conns.drain() {
+            conn.lock().await.stop_event_channel();
         }
         self.raop_conns.clear();
         if let Some(p) = self.ptp.take() {
@@ -755,7 +845,7 @@ fn init_logging() -> (Option<PathBuf>, Option<tracing_appender::non_blocking::Wo
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (data_dir, _log_guard) = init_logging();
-    tracing::info!("AirStereo2.Engine 1.1.2 (open-rust) starting");
+    tracing::info!("AirStereo2.Engine 1.1.3 (open-rust) starting");
 
     let emitter = Arc::new(EventEmitter::new());
     emitter.emit_banner();
@@ -780,6 +870,11 @@ async fn main() -> anyhow::Result<()> {
     let mut pending_codec_confirm: Option<Vec<FrontendEndpointSelection>> = None;
     let mut session_seq: u64 = 0;
     let mut active = ActiveSession {
+        in_standby_emitted: false,
+        dacp: None,
+        targets: Vec::new(),
+        published_volume: HashMap::new(),
+        polls: HashMap::new(),
         id: 0,
         playout_ms: 120,
         actual_codec: AudioCodec::Alac,
@@ -798,14 +893,14 @@ async fn main() -> anyhow::Result<()> {
     let mut recent_takeover: Option<(Instant, u32)> = None;
     let mut adaptive_ptp = AdaptivePtpLeadController::default();
     let mut auto_resync = AutoResyncPolicy::default();
-    let mut in_standby_emitted = false;
     let mut calibration_locked = false;
     let mut calibration_session_max_ms: Option<u32> = None;
     let mut vernier_offset_ms: i32 = 0;
     let mut rtt_rate_expiry: Option<Instant> = None;
     let mut last_drift_emit = Instant::now();
     let (recv_event_tx, mut recv_event_rx) = tokio::sync::mpsc::unbounded_channel::<ReceiverEvent>();
-    let _dacp_server = match DacpServer::start(recv_event_tx.clone()).await {
+    let (poll_tx, mut poll_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, IpAddr, u64, Option<i32>)>();
+    active.dacp = match DacpServer::start(recv_event_tx.clone()).await {
         Ok(srv) => {
             tracing::info!("DACP reverse-control server listening on TCP port {}", srv.port);
             Some(srv)
@@ -825,12 +920,26 @@ async fn main() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
+            Some((session, ip, revision, percent)) = poll_rx.recv() => {
+                if session == active.id {
+                    if let Some(poll) = active.polls.get_mut(&ip) {
+                        poll.completed(percent.is_some());
+                        if poll.revision == revision {
+                            if let Some(pct) = percent { active.publish_volume(&emitter, ip, pct); }
+                        }
+                    }
+                }
+            }
             Some(evt) = recv_event_rx.recv() => {
                 match evt {
                     ReceiverEvent::Volume(ip, pct) => {
-                        emitter.volume_current(&ip.to_string(), pct as i32);
+                        if active.ap2_conns.contains_key(&ip) || active.raop_conns.contains_key(&ip) {
+                            if let Some(poll) = active.polls.get_mut(&ip) { poll.revision += 1; }
+                            active.publish_volume(&emitter, ip, pct as i32);
+                        }
                     }
                     ReceiverEvent::RemoteCommand(ip, cmd) => {
+                        if !active.ap2_conns.contains_key(&ip) && !active.raop_conns.contains_key(&ip) { continue; }
                         tracing::info!("Receiver remote command from {ip}: {cmd}");
                         emitter.remote_command(&ip.to_string(), cmd);
                     }
@@ -842,7 +951,6 @@ async fn main() -> anyhow::Result<()> {
                             preempted_session = handle_ap2_disconnect(
                                 &emitter, &mut active, &mut recent_takeover, preempt_ip, auto_recovery, "event-channel",
                             ).await;
-                            in_standby_emitted = false;
                             auto_resync.reset();
                         }
                     }
@@ -862,12 +970,11 @@ async fn main() -> anyhow::Result<()> {
                 // without disconnecting receivers (exact match to decompiled tick.c L3256-3280).
                 if let Some(s) = &active.streamer {
                     let stby_now = s.is_in_standby();
-                    if stby_now && !in_standby_emitted {
-                        in_standby_emitted = true;
-                        emitter.status_global("STANDBY");
-                    } else if !stby_now && in_standby_emitted {
-                        in_standby_emitted = false;
-                        emitter.status_global("ACTIVE");
+                    if stby_now != active.in_standby_emitted {
+                        active.in_standby_emitted = stby_now;
+                        for ep in &active.endpoints {
+                            emitter.status(if stby_now { "STANDBY" } else { "ACTIVE" }, &ep.ip, None);
+                        }
                     }
                     // Forward PTP drift ppb to streamer & broadcast [Latency] DRIFT every 5s (tick.c L7264-7388)
                     if let Some(ptp) = &active.ptp {
@@ -888,7 +995,13 @@ async fn main() -> anyhow::Result<()> {
                 let mut dead_ip: Option<(IpAddr, String)> = None;
                 let mut latest_rtt_ms: Option<u32> = None;
                 for (&ip, conn) in active.ap2_conns.iter_mut() {
-                    match conn.feedback_rtt_ms().await {
+                    // A volume poll owns the same RTSP stream. Defer this tick's
+                    // feedback rather than making the control loop wait on a slow poll.
+                    let rtt = match conn.try_lock() {
+                        Ok(mut session) => session.feedback_rtt_ms().await,
+                        Err(_) => continue,
+                    };
+                    match rtt {
                         Ok(rtt_ms) => {
                             let rtt_u32 = rtt_ms.max(0.0).round() as u32;
                             latest_rtt_ms = Some(latest_rtt_ms.map_or(rtt_u32, |prev| prev.max(rtt_u32)));
@@ -904,8 +1017,17 @@ async fn main() -> anyhow::Result<()> {
                                     );
                                 }
                             }
-                            if let Ok(Some(pct)) = conn.get_volume_percent().await {
-                                emitter.volume_current(&ip.to_string(), pct);
+                            let poll = active.polls.entry(ip).or_default();
+                            if !poll.pending && Instant::now() >= poll.next {
+                                poll.pending = true;
+                                let conn = Arc::clone(conn);
+                                let tx = poll_tx.clone();
+                                let session = active.id;
+                                let revision = poll.revision;
+                                tokio::spawn(async move {
+                                    let percent = conn.lock().await.get_volume_percent().await.ok().flatten();
+                                    let _ = tx.send((session, ip, revision, percent));
+                                });
                             }
                         }
                         Err(e) => {
@@ -923,7 +1045,6 @@ async fn main() -> anyhow::Result<()> {
                     preempted_session = handle_ap2_disconnect(
                         &emitter, &mut active, &mut recent_takeover, ip, auto_recovery, "feedback-error",
                     ).await;
-                    in_standby_emitted = false;
                     auto_resync.reset();
                     continue;
                 }
@@ -1002,6 +1123,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 for ip in dead_raop {
+                    active.remove_target(ip);
                     active.raop_conns.remove(&ip);
                     let matching: Vec<_> = active.endpoints.iter().filter(|e| e.ip == ip.to_string()).cloned().collect();
                     if matching.is_empty() {
@@ -1015,7 +1137,6 @@ async fn main() -> anyhow::Result<()> {
                 }
                 if !active.is_active() {
                     active.stop_all().await;
-                    in_standby_emitted = false;
                 }
             }
             _ = recovery_tick.tick(), if auto_recovery && !active.is_active() && preempted_session.is_some() => {
@@ -1075,22 +1196,8 @@ async fn main() -> anyhow::Result<()> {
             }
             next = lines.next_line() => {
                 let Ok(Some(line)) = next else { break };
-                if !line.starts_with("DEVICE_HINT ") {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("PASSWORD ") {
-                        let ip_part = trimmed.split_whitespace().nth(1).unwrap_or("");
-                        let has_pw = trimmed.split_whitespace().nth(2).is_some();
-                        tracing::info!(
-                            "Command: PASSWORD {} {}",
-                            ip_part,
-                            if has_pw { "<redacted>" } else { "<cleared>" }
-                        );
-                    } else if trimmed.starts_with("PIN ") {
-                        let ip_part = trimmed.split_whitespace().nth(1).unwrap_or("");
-                        tracing::info!("Command: PIN {} <redacted>", ip_part);
-                    } else {
-                        tracing::info!("Command: {}", trimmed);
-                    }
+                if let Some(summary) = command_log_summary(&line) {
+                    tracing::info!("Command: {summary}");
                 }
                 match parse_command(&line) {
                     BackendCommand::IpcFormatJson3 => emitter.enable_json_v3(),
@@ -1100,6 +1207,7 @@ async fn main() -> anyhow::Result<()> {
                         emitter.emit("Codec", "REQUESTED", json!({ "codec": c.as_str() }), c.as_str());
                     }
                     BackendCommand::CodecConfirm(ip, accept) => {
+                        if !pending_codec_confirm.as_ref().is_some_and(|eps| eps.iter().any(|ep| ep.ip == ip)) { continue; }
                         tracing::info!("Codec confirm for {ip}: accept={accept}");
                         if let Some(pending) = pending_codec_confirm.take() {
                             if accept {
@@ -1399,11 +1507,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    BackendCommand::NowPlaying { title, artist, album } => {
-                        // AirPlay 2 HomePods reject classic RAOP `application/x-dmap-tagged` SET_PARAMETER on
-                        // the HAP control socket; log cleanly without risking control-stream desync.
-                        tracing::debug!("NOW_PLAYING updated: title={title:?} artist={artist:?} album={album:?}");
-                    }
+                    BackendCommand::NowPlaying => tracing::debug!("NOW_PLAYING ignored"),
                     BackendCommand::SetCaptureDefault => {
                         capture_enabled = true;
                         capture_device_id = None;
@@ -1466,14 +1570,15 @@ async fn main() -> anyhow::Result<()> {
                     BackendCommand::Volume(ip_str, vol) => {
                         if let Ok(ip) = ip_str.parse::<IpAddr>() {
                             let ok = if let Some(c) = active.ap2_conns.get_mut(&ip) {
-                                c.set_volume(vol).await.is_ok()
+                                c.lock().await.set_volume(vol).await.is_ok()
                             } else if let Some(c) = active.raop_conns.get_mut(&ip) {
                                 c.set_volume(vol).await.is_ok()
                             } else {
                                 false
                             };
                             if ok {
-                                emitter.volume_current(&ip_str, (vol * 100.0).round() as i32);
+                                if let Some(poll) = active.polls.get_mut(&ip) { poll.revision += 1; }
+                                active.publish_volume(&emitter, ip, (vol * 100.0).round() as i32);
                             }
                         }
                     }
@@ -1482,12 +1587,13 @@ async fn main() -> anyhow::Result<()> {
                             let ok = if let Some(c) = active.raop_conns.get_mut(&ip) {
                                 c.set_volume(vol).await.is_ok()
                             } else if let Some(c) = active.ap2_conns.get_mut(&ip) {
-                                c.set_volume(vol).await.is_ok()
+                                c.lock().await.set_volume(vol).await.is_ok()
                             } else {
                                 false
                             };
                             if ok {
-                                emitter.volume_current(&sel.ip, (vol * 100.0).round() as i32);
+                                if let Some(poll) = active.polls.get_mut(&ip) { poll.revision += 1; }
+                                active.publish_volume(&emitter, ip, (vol * 100.0).round() as i32);
                             }
                         }
                     }
@@ -1573,15 +1679,30 @@ async fn main() -> anyhow::Result<()> {
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
-                    BackendCommand::Remove(ip_str) => {
+                    cmd @ (BackendCommand::Remove(_) | BackendCommand::RemoveHinted(_)) => {
+                        let (ip_str, event_id) = match cmd {
+                            BackendCommand::Remove(ip) => (ip, None),
+                            BackendCommand::RemoveHinted(sel) => (sel.ip.clone(), Some(sel.event_id())),
+                            _ => unreachable!(),
+                        };
+                        let prompted = pending_codec_confirm.as_ref().and_then(|eps| eps.first()).is_some_and(|ep| ep.ip == ip_str);
+                        cancel_codec_target(&mut pending_codec_confirm, &ip_str);
+                        if prompted {
+                            if let Some(next) = pending_codec_confirm.as_ref().and_then(|eps| eps.first()) {
+                                emitter.codec_confirm_required(&next.ip, "PCM", "ALAC", "homepod_requires_alac");
+                            }
+                        }
+                        let mut resume_auth = None;
                         if let Some(auth) = pending_auth.as_mut() {
                             auth.pending_pin_sessions.remove(&ip_str);
                             auth.pending_password_ips.remove(&ip_str);
+                            if let Ok(ip) = ip_str.parse::<IpAddr>() { auth.pre_paired_conns.remove(&ip); }
                             auth.endpoints.retain(|e| e.ip != ip_str);
-                            if auth.endpoints.is_empty()
-                                || (auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty())
-                            {
+                            if auth.endpoints.is_empty() {
                                 pending_auth = None;
+                            } else if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
+                                if auth.pre_paired_conns.is_empty() { pending_auth = None; }
+                                else { resume_auth = Some(auth.endpoints.clone()); }
                             }
                         }
                         if let Some(ps) = &mut preempted_session {
@@ -1591,41 +1712,30 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                            if let Some(mut c) = active.ap2_conns.remove(&ip) {
-                                let _ = c.teardown().await;
+                            active.remove_target(ip);
+                            if let Some(c) = active.ap2_conns.remove(&ip) {
+                                let _ = c.lock().await.teardown().await;
                             }
-                            if let Some(mut c) = active.raop_conns.remove(&ip) {
-                                let _ = c.teardown().await;
-                            }
+                            if let Some(mut c) = active.raop_conns.remove(&ip) { let _ = c.teardown().await; }
                             active.endpoints.retain(|e| e.ip != ip_str);
-                            emitter.status("DISCONNECTED", &ip_str, None);
-                            if !active.is_active() {
-                                active.stop_all().await;
-                            }
+                            if let Some(id) = event_id { emitter.endpoint_status("DISCONNECTED", &id, &ip_str, None); }
+                            else { emitter.status("DISCONNECTED", &ip_str, None); }
+                            if !active.is_active() { active.stop_all().await; }
                         }
-                    }
-                    BackendCommand::RemoveHinted(sel) => {
-                        if let Some(ps) = &mut preempted_session {
-                            ps.endpoints.retain(|e| e.ip != sel.ip);
-                            if ps.endpoints.is_empty() {
-                                preempted_session = None;
-                            }
-                        }
-                        if let Ok(ip) = sel.ip.parse::<IpAddr>() {
-                            if let Some(mut c) = active.raop_conns.remove(&ip) {
-                                let _ = c.teardown().await;
-                            }
-                            if let Some(mut c) = active.ap2_conns.remove(&ip) {
-                                let _ = c.teardown().await;
-                            }
-                            active.endpoints.retain(|e| e.ip != sel.ip);
-                            emitter.endpoint_status("DISCONNECTED", &sel.event_id(), &sel.ip, None);
-                            if !active.is_active() {
-                                active.stop_all().await;
-                            }
+                        if let Some(endpoints) = resume_auth {
+                            connect_endpoints(
+                                &emitter, &resolver, &mut active, &mut session_seq, endpoints,
+                                requested_codec, requested_sample_rate, render_delay_ms,
+                                calibration_latency_ms.or(profile_latency_ms), calibration_session_max_ms, vernier_offset_ms,
+                                &eq_state, standby_enabled, standby_timeout_mins, capture_enabled, &capture_device_id,
+                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                &mut pending_codec_confirm, &recv_event_tx,
+                            ).await;
+                            adaptive_ptp.reset(active.playout_ms);
                         }
                     }
                     BackendCommand::RemoveAll => {
+                        pending_codec_confirm = None;
                         preempted_session = None;
                         recent_takeover = None;
                         pending_auth = None;
@@ -1637,29 +1747,18 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     BackendCommand::NetworkCheck(targets) => {
-                        tracing::info!("Network check requested for {} target(s)", targets.len());
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let receivers: Vec<serde_json::Value> = targets
-                            .iter()
-                            .map(|ip| json!({ "ip": ip, "reachable": true }))
-                            .collect();
-                        let exe_path = std::env::current_exe()
-                            .ok()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        let report = json!({
-                            "status": "ok",
-                            "checked_unix_ms": now_ms,
-                            "duration_ms": 5,
-                            "findings": [],
-                            "receivers": receivers,
-                            "firewall": { "program": exe_path }
+                        let targets = targets.into_iter().map(|ip| {
+                            let port = ip.parse().ok().and_then(|addr| resolver.resolve_by_ip(addr))
+                                .map(|d| if d.supports_airplay2() { d.airplay_port } else { d.raop_port.unwrap_or(d.airplay_port) })
+                                .filter(|&p| p != 0).unwrap_or(7000);
+                            (ip, port)
+                        }).collect();
+                        let emitter = Arc::clone(&emitter);
+                        tokio::spawn(async move {
+                            let report = network_report(targets).await;
+                            let text = report.to_string();
+                            emitter.emit("Diag", "NETWORK", report, &text);
                         });
-                        let report_str = report.to_string();
-                        emitter.emit("Diag", "NETWORK", report, &report_str);
                     }
                     BackendCommand::DiagSummary => {
                         let connected: Vec<String> = active
@@ -1687,7 +1786,7 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or((0, 0, String::new()));
                         let summary = json!({
                             "schema": 1,
-                            "engine": "AirStereo2.Engine 1.1.2 (open-rust)",
+                            "engine": "AirStereo2.Engine 1.1.3 (open-rust)",
                             "session_id": active.id,
                             "active": active.is_active(),
                             "profile": active.profile,
@@ -1740,7 +1839,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     BackendCommand::Unknown(other) => {
                         if !other.is_empty() {
-                            tracing::debug!("Ignored backend command: {other}");
+                            tracing::debug!("Ignored unknown backend command");
                         }
                     }
                 }
@@ -1788,7 +1887,7 @@ async fn trigger_preemption(
         saved_endpoints.len()
     );
     // Stop capture/streamer/PTP immediately without blocking on dead TCP sockets
-    active.stop_all_local();
+    active.stop_all_local().await;
     active.endpoints.clear();
 
     if auto_recovery && takeover_num >= 3 {
@@ -1845,11 +1944,10 @@ async fn handle_ap2_disconnect(
     auto_recovery: bool,
     source: &str,
 ) -> Option<PreemptedSession> {
-    let port = active
-        .ap2_conns
-        .get(&ip)
-        .map(|c| c.device.airplay_port)
-        .unwrap_or(7000);
+    let port = match active.ap2_conns.get(&ip) {
+        Some(c) => c.lock().await.device.airplay_port,
+        None => 7000,
+    };
     // Probe reachability before claiming external takeover:
     // If GET /info fails (network unreachable / timeout), it is a LAN/Wi-Fi disconnect, NOT a takeover.
     match probe_receiver_info(ip, port).await {
@@ -1867,7 +1965,7 @@ async fn handle_ap2_disconnect(
             let saved_endpoints = active.endpoints.clone();
             // Network is already confirmed unreachable; stop local pipelines immediately
             // without waiting for serial RTSP TEARDOWN timeouts on dead sockets.
-            active.stop_all_local();
+            active.stop_all_local().await;
             active.endpoints.clear();
             let reason = format!("TCP probe failed: device unreachable on network ({probe_err})");
             for ep in &saved_endpoints {
@@ -1987,9 +2085,6 @@ async fn connect_endpoints(
     if !capture_enabled {
         tracing::warn!("connect_endpoints proceeding with default loopback even though capture_enabled was false");
     }
-    active.stop_all().await;
-    *session_seq += 1;
-    active.id = *session_seq;
 
     let mut resolved: Vec<(FrontendEndpointSelection, IpAddr, DeviceDescriptor)> = Vec::new();
     for sel in &endpoints {
@@ -2018,6 +2113,23 @@ async fn connect_endpoints(
         return;
     }
 
+    let classic = |sel: &FrontendEndpointSelection, desc: &DeviceDescriptor| {
+        (sel.is_raop || desc.raop_port.is_some()) && !desc.supports_airplay2()
+    };
+    let use_raop = resolved.iter().all(|(sel, _, desc)| classic(sel, desc));
+    if !use_raop && resolved.iter().any(|(sel, _, desc)| classic(sel, desc)) {
+        for (sel, ip, _) in &resolved {
+            if !active.ap2_conns.contains_key(ip) && !active.raop_conns.contains_key(ip) {
+                emitter.status("FAILED", &sel.ip, Some("Cannot mix AirPlay 1 (RAOP) and AirPlay 2 in one session"));
+            }
+        }
+        return;
+    }
+    active.stop_all().await;
+    active.endpoints.clear();
+    *session_seq += 1;
+    active.id = *session_seq;
+
     let Ok((control_sock, local_control_port)) = AudioStreamer::bind_control_socket() else {
         for (sel, _, _) in &resolved {
             emitter.status("FAILED", &sel.ip, Some("Failed to bind local UDP control port"));
@@ -2025,7 +2137,6 @@ async fn connect_endpoints(
         return;
     };
 
-    let use_raop = resolved.iter().all(|(sel, _, desc)| sel.is_raop && !desc.supports_airplay2());
     // Exact decompiled baseline playout lead (`session/latency.c 0x1404c5d50`):
     // baseline(Group=120ms, Solo HomePod=50ms, Solo Apple TV=80ms, AirPort Express 2=60ms, RAOP=220ms) + render_delay_ms.
     let baseline_ms = compute_target_playout_ms(resolver, &endpoints, use_raop, render_delay_ms);
@@ -2101,6 +2212,7 @@ async fn connect_endpoints(
                     {
                         Ok(res) => {
                             rtp_targets.push(res.rtp_target);
+                            if let Some(server) = &mut active.dacp { server.register_peer(*ip, conn.dacp_peer()); }
                             active.raop_conns.insert(*ip, conn);
                             connected_ips.push(sel.ip.clone());
                             connected_endpoints.push(sel.clone());
@@ -2306,7 +2418,8 @@ async fn connect_endpoints(
                         format = AudioFormat::new(actual_codec, actual_sr);
                     }
                     rtp_targets.push(res.rtp_target);
-                    active.ap2_conns.insert(ip, conn);
+                    if let Some(server) = &mut active.dacp { server.register_peer(ip, conn.dacp_peer()); }
+                    active.ap2_conns.insert(ip, Arc::new(tokio::sync::Mutex::new(conn)));
                     connected_ips.push(sel.ip.clone());
                     connected_endpoints.push(sel.clone());
                     emitter.status("CONNECTED", &sel.ip, None);
@@ -2355,6 +2468,7 @@ async fn connect_endpoints(
     }
 
     if !rtp_targets.is_empty() {
+        active.targets = rtp_targets.clone();
         let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(12);
         let final_lat_samples = actual_sr.ms_to_samples(latency_ms as u64) as u32;
         let timing_anchor = if let Some(ptp) = &active.ptp {
@@ -2389,10 +2503,12 @@ async fn connect_endpoints(
                     }
                     let profile = if use_raop {
                         if connected_ips.len() > 1 { "ClassicRaopGroup" } else { "ClassicRaopSolo" }
-                    } else if connected_ips.len() > 1 {
-                        "GroupHomePod"
                     } else {
-                        "NativePtpHomePod"
+                        let homepods = resolved.iter().filter(|(s, _, _)| connected_ips.contains(&s.ip)).all(|(_, _, d)| d.is_homepod());
+                        match (connected_ips.len() > 1, homepods) {
+                            (true, true) => "GroupHomePod", (true, false) => "GroupAirPlay2",
+                            (false, true) => "NativePtpHomePod", (false, false) => "NativePtpAirPlay2",
+                        }
                     };
                     active.actual_codec = actual_codec;
                     active.actual_sr = actual_sr;
@@ -2414,6 +2530,63 @@ async fn connect_endpoints(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn metadata_and_pin_do_not_enter_logs() {
+        let metadata = r#"NOW_PLAYING {"artwork_base64":"test-artwork","title":"test-title"}"#;
+        assert_eq!(command_log_summary(metadata), None);
+        assert!(matches!(parse_command(metadata), BackendCommand::NowPlaying));
+        for pin in ["", "12", "123456789", "123a", "１２３４", "1234 extra"] {
+            let cmd = format!("PIN 127.0.0.1 {pin}");
+            assert!(matches!(parse_command(&cmd), BackendCommand::Unknown(_)));
+            assert_eq!(command_log_summary(&cmd), Some("PIN <redacted>"));
+        }
+        for pin in ["0123", "01234567"] {
+            assert!(matches!(parse_command(&format!("PIN 127.0.0.1 {pin}")), BackendCommand::Pin(_, s) if s == pin));
+        }
+    }
+
+    #[test]
+    fn cancelling_codec_targets_preserves_only_remaining_members() {
+        let mut pending = Some(["127.0.0.1", "127.0.0.2"].map(|ip| FrontendEndpointSelection {
+            ip: ip.into(), instance_name: String::new(), is_raop: false,
+        }).to_vec());
+        cancel_codec_target(&mut pending, "127.0.0.1");
+        assert_eq!(pending.as_ref().unwrap()[0].ip, "127.0.0.2");
+        cancel_codec_target(&mut pending, "127.0.0.2");
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn volume_poll_backs_off_on_failure_and_resets_on_success() {
+        let mut poll = VolumePoll::default();
+        for failures in 1..=8 {
+            let now = Instant::now();
+            poll.pending = true;
+            poll.completed(false);
+            assert!(!poll.pending);
+            assert_eq!(poll.failures, failures.min(6));
+            assert!(poll.next >= now + Duration::from_secs(2 << failures.min(6)));
+        }
+        poll.completed(true);
+        assert_eq!(poll.failures, 0);
+        assert!(poll.next <= Instant::now());
+    }
+
+    #[tokio::test]
+    async fn network_check_reports_actual_tcp_reachability() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let targets = vec![("127.0.0.1".into(), port)];
+        let report = network_report(targets.clone()).await;
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["receivers"][0]["reachable"], true);
+        drop(listener);
+        let report = network_report(targets).await;
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["findings"][0]["receiver"], "127.0.0.1");
+        assert_eq!(report["receivers"][0]["reachable"], false);
+    }
 
     #[test]
     fn rotating_log_writer_rotates_and_caps_at_2x_limit() {

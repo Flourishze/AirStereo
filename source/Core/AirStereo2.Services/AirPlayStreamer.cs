@@ -50,15 +50,11 @@ public class AirPlayStreamer : IDisposable
 
 	private readonly object _volumeLock = new object();
 
-	private readonly Dictionary<string, int> _pendingVolumes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
 	private readonly Dictionary<string, string> _pendingVolumeCommands = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
 	private readonly Dictionary<string, DateTime> _lastVolumeSentUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
 	private readonly Dictionary<string, Timer> _volumeTimers = new Dictionary<string, Timer>(StringComparer.OrdinalIgnoreCase);
-
-	private readonly Dictionary<string, int> _lastSentVolume = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
 	private static readonly TimeSpan VolumeCommandInterval = TimeSpan.FromMilliseconds(30.0);
 
@@ -1056,7 +1052,7 @@ public class AirPlayStreamer : IDisposable
 		if (TryNormalizeIp(ip, out string normalized))
 		{
 			volume = Math.Clamp(volume, 0, 100);
-			QueueVolumeCommand(normalized, volume, $"VOL {normalized} {volume}");
+			QueueVolumeCommand(normalized, $"VOL {normalized} {volume}");
 		}
 	}
 
@@ -1069,69 +1065,58 @@ public class AirPlayStreamer : IDisposable
 			string text = JsonSerializer.Serialize(new object[2] { backendEndpointSelection, volume });
 			if (!ContainsCommandUnsafeChars(text))
 			{
-				QueueVolumeCommand("endpoint:" + EndpointSelectorKey(backendEndpointSelection), volume, "VOL_HINTED " + text);
+				QueueVolumeCommand("endpoint:" + EndpointSelectorKey(backendEndpointSelection), "VOL_HINTED " + text);
 			}
 		}
 	}
 
-	private void QueueVolumeCommand(string key, int volume, string command)
+	private void QueueVolumeCommand(string key, string command)
 	{
 		lock (_volumeLock)
 		{
-			if (_lastSentVolume.TryGetValue(key, out var value) && value == volume && !_pendingVolumes.ContainsKey(key))
+			if (_disposing)
 			{
 				return;
 			}
-		}
-		bool flag = false;
-		lock (_volumeLock)
-		{
-			_pendingVolumes[key] = volume;
+			if (_volumeTimers.ContainsKey(key))
+			{
+				_pendingVolumeCommands[key] = command;
+				return;
+			}
+			_lastVolumeSentUtc.TryGetValue(key, out DateTime lastSentUtc);
+			TimeSpan elapsed = DateTime.UtcNow - lastSentUtc;
+			if (elapsed >= VolumeCommandInterval)
+			{
+				WriteVolumeCommand(key, command);
+				return;
+			}
 			_pendingVolumeCommands[key] = command;
-			_lastSentVolume[key] = volume;
-			DateTime utcNow = DateTime.UtcNow;
-			_lastVolumeSentUtc.TryGetValue(key, out var value2);
-			TimeSpan timeSpan = utcNow - value2;
-			if (!_volumeTimers.ContainsKey(key) && timeSpan >= VolumeCommandInterval)
-			{
-				_pendingVolumes.Remove(key);
-				_pendingVolumeCommands.Remove(key);
-				_lastVolumeSentUtc[key] = utcNow;
-				flag = true;
-			}
-			else if (!_volumeTimers.ContainsKey(key))
-			{
-				TimeSpan dueTime = VolumeCommandInterval - timeSpan;
-				_volumeTimers[key] = new Timer(delegate
-				{
-					FlushPendingVolume(key);
-				}, null, dueTime, Timeout.InfiniteTimeSpan);
-			}
-		}
-		if (flag)
-		{
-			WriteCommand(command);
+			_volumeTimers[key] = new Timer(_ => FlushPendingVolume(key), null, VolumeCommandInterval - elapsed, Timeout.InfiniteTimeSpan);
 		}
 	}
 
 	private void FlushPendingVolume(string key)
 	{
-		string command;
 		lock (_volumeLock)
 		{
-			if (_volumeTimers.Remove(key, out Timer value))
+			if (_volumeTimers.Remove(key, out Timer? timer))
 			{
-				value.Dispose();
+				timer.Dispose();
 			}
-			if (!_pendingVolumes.Remove(key, out var value2) || !_pendingVolumeCommands.Remove(key, out string value3))
+			if (_pendingVolumeCommands.Remove(key, out string? command) && !_disposing)
 			{
-				return;
+				WriteVolumeCommand(key, command);
 			}
-			command = value3;
-			_lastSentVolume[key] = value2;
+		}
+	}
+
+	private void WriteVolumeCommand(string key, string command)
+	{
+		// Writing to the pipe does not confirm the receiver applied the value. Only rate-limit here.
+		if (WriteCommand(command))
+		{
 			_lastVolumeSentUtc[key] = DateTime.UtcNow;
 		}
-		WriteCommand(command);
 	}
 
 	public void SetLatency(int milliseconds)
@@ -1226,10 +1211,6 @@ public class AirPlayStreamer : IDisposable
 		{
 			_backendBuild = info;
 		}
-		if (cleanLine.StartsWith("[MediaCommand] ", StringComparison.Ordinal) && SettingsManager.ReadConfig((AppConfig config) => config.ReceiverMediaControlEnabled))
-		{
-			WindowsMediaSessionService.Instance.TryHandleMediaCommandAsync(cleanLine);
-		}
 		bool flag = false;
 		lock (_commandLock)
 		{
@@ -1247,6 +1228,10 @@ public class AirPlayStreamer : IDisposable
 		if (num >= 3)
 		{
 			WriteCommand("IPC_FORMAT JSON 3");
+		}
+		if (cleanLine.StartsWith("[MediaCommand] ", StringComparison.Ordinal) && SettingsManager.ReadConfig(config => config.ReceiverMediaControlEnabled))
+		{
+			_ = WindowsMediaSessionService.Instance.TryHandleMediaCommandAsync(cleanLine);
 		}
 		if (cleanLine.StartsWith("[Diag] SUMMARY ", StringComparison.Ordinal))
 		{
@@ -2000,12 +1985,13 @@ public class AirPlayStreamer : IDisposable
 		return "PASSWORD " + ip;
 	}
 
-	public void SetPin(string ip, string pin)
+	public bool SetPin(string ip, string pin)
 	{
 		if (TryNormalizeIp(ip, out string normalized) && TryNormalizePin(pin, out string normalized2))
 		{
-			WriteCommand("PIN " + normalized + " " + normalized2);
+			return WriteCommand("PIN " + normalized + " " + normalized2);
 		}
+		return false;
 	}
 
 	public void SetCaptureDefault()
@@ -2255,7 +2241,7 @@ public class AirPlayStreamer : IDisposable
 			return false;
 		}
 		string text = pin.Trim();
-		if (ContainsCommandUnsafeChars(text) || text.Length < 4 || text.Length > 8 || !text.All(char.IsDigit))
+		if (ContainsCommandUnsafeChars(text) || text.Length < 4 || text.Length > 8 || !text.All(char.IsAsciiDigit))
 		{
 			return false;
 		}
@@ -2341,7 +2327,6 @@ public class AirPlayStreamer : IDisposable
 				value.Dispose();
 			}
 			_volumeTimers.Clear();
-			_pendingVolumes.Clear();
 			_pendingVolumeCommands.Clear();
 		}
 		Process backendProcess;

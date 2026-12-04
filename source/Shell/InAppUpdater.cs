@@ -26,13 +26,16 @@ internal readonly record struct UpdateDownloadProgress(
 
 internal static class InAppUpdater
 {
-    internal const string CurrentAppVersion = "1.1.2";
+    internal const string CurrentAppVersion = "1.1.3";
     internal const string RepoHomeUrl = "https://github.com/Flourishze/AirStereo";
     internal const string IssuesUrl = "https://github.com/Flourishze/AirStereo/issues";
     internal const string ReleasesPageUrl = "https://github.com/Flourishze/AirStereo/releases";
     internal const string StoreProductUrl = "ms-windows-store://pdp/?productid=9NMX9H3GBGJ4";
     const string LatestReleaseWebUrl = "https://github.com/Flourishze/AirStereo/releases/latest";
     const string LatestReleaseApiUrl = "https://api.github.com/repos/Flourishze/AirStereo/releases/latest";
+    const string PendingMsiCleanupPreference = "pendingDeleteUpdateMsi";
+
+    sealed record PendingMsiCleanup(string MsiPath, string TargetVersion);
 
     static readonly byte[] MsiOleHeader = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
     static readonly SemaphoreSlim quietCheckGate = new(1, 1);
@@ -176,9 +179,9 @@ internal static class InAppUpdater
         string sumsUrl = $"{baseUrl}/SHA256SUMS.txt";
         string msiUrl = $"{baseUrl}/{Uri.EscapeDataString(fileName)}";
 
-        string updateDir = Path.Combine(Path.GetTempPath(), "AirStereo2-Update");
+        string updateDir = GetUpdateDirectory();
         Directory.CreateDirectory(updateDir);
-        CleanupStaleFiles(updateDir, fileName);
+        CleanupStalePartialDownloads(updateDir);
 
         // 1) Download and parse SHA256SUMS.txt first (mandatory integrity check).
         progress?.Report(new UpdateDownloadProgress(0, 0, 0, 0, WinUiLanguage.T("正在获取校验文件…")));
@@ -304,6 +307,77 @@ internal static class InAppUpdater
         catch { return false; }
     }
 
+    internal static void SchedulePostInstallCleanup(string msiPath, string targetVersion)
+    {
+        if (IsStoreEdition) return;
+        UiPreferences.Set(PendingMsiCleanupPreference, new PendingMsiCleanup(msiPath, targetVersion));
+    }
+
+    internal static void ClearPostInstallCleanup()
+    {
+        if (IsStoreEdition) return;
+        UiPreferences.Set<PendingMsiCleanup?>(PendingMsiCleanupPreference, null);
+    }
+
+    internal static void TryRunPendingPostInstallCleanup()
+    {
+        if (IsStoreEdition) return;
+        var pending = UiPreferences.Read<PendingMsiCleanup?>(PendingMsiCleanupPreference, null);
+        if (pending is null) return;
+
+        try {
+            string updateDir = Path.GetFullPath(GetUpdateDirectory());
+            string? msiPath = GetCleanupMsiPath(updateDir, pending.MsiPath);
+            if (msiPath is not null && !string.IsNullOrWhiteSpace(pending.TargetVersion) &&
+                TryParseVersion(CurrentAppVersion, out var current) && TryParseVersion(pending.TargetVersion, out var target)) {
+                if (!TryFinishMsiCleanup(updateDir, msiPath, current >= target)) return;
+            }
+            ClearPostInstallCleanup();
+        } catch (IOException) {
+            // A locked installer or an unavailable preference file can be retried next launch.
+        } catch (UnauthorizedAccessException) {
+        }
+    }
+
+    static string GetUpdateDirectory() => Path.Combine(Path.GetTempPath(), "AirStereo2-Update");
+
+    static string? GetCleanupMsiPath(string updateDir, string? pendingPath)
+    {
+        if (string.IsNullOrWhiteSpace(pendingPath) || !Path.IsPathFullyQualified(pendingPath)) return null;
+        try {
+            string fullPath = Path.GetFullPath(pendingPath);
+            if (!string.Equals(Path.GetDirectoryName(fullPath), updateDir, StringComparison.OrdinalIgnoreCase)) return null;
+            string fileName = Path.GetFileName(fullPath);
+            if (!string.Equals(Path.GetExtension(fileName), ".msi", StringComparison.OrdinalIgnoreCase) ||
+                fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+            return Path.Combine(updateDir, fileName);
+        } catch (ArgumentException) {
+            return null;
+        } catch (PathTooLongException) {
+            return null;
+        }
+    }
+
+    static bool TryFinishMsiCleanup(string updateDir, string msiPath, bool versionReached)
+    {
+        try {
+            // Downloads are direct children. Reject an update directory or installer redirected by a reparse point.
+            const FileAttributes directoryOrLink = FileAttributes.Directory | FileAttributes.ReparsePoint;
+            if ((File.GetAttributes(updateDir) & directoryOrLink) != FileAttributes.Directory) return true;
+            if ((File.GetAttributes(msiPath) & directoryOrLink) != 0) return true;
+            if (!versionReached) return false;
+            File.Delete(msiPath);
+        } catch (FileNotFoundException) {
+        } catch (DirectoryNotFoundException) {
+        }
+
+        // Non-recursive deletion succeeds only when no other downloads remain.
+        try { Directory.Delete(updateDir); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return true;
+    }
+
     internal static void LaunchMsiUpgrade(string msiPath)
     {
         if (IsStoreEdition || !File.Exists(msiPath))
@@ -318,14 +392,11 @@ internal static class InAppUpdater
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
     }
 
-    static void CleanupStaleFiles(string dir, string keepFileName)
+    static void CleanupStalePartialDownloads(string dir)
     {
         try {
-            foreach (string f in Directory.GetFiles(dir)) {
-                string name = Path.GetFileName(f);
-                if (!string.Equals(name, keepFileName, StringComparison.OrdinalIgnoreCase))
-                    TryDelete(f);
-            }
+            foreach (string f in Directory.EnumerateFiles(dir, "*.msi.part"))
+                TryDelete(f);
         } catch { }
     }
 
