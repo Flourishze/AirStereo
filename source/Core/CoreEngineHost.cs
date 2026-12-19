@@ -146,7 +146,7 @@ public sealed class CoreEngineHost : IDisposable
         _streamer.LogReceived += Log;
         LocalOutputMuteService.RecoverAbandonedLease(); // The Shell owns runtime endpoint muting.
         _media.Start();
-        Log("AirStereo2 1.1.3 音频与设备服务已就绪（AirStereo2.Engine.exe）");
+        Log("AirStereo2 1.1.4 音频与设备服务已就绪（AirStereo2.Engine.exe）");
 
         _snapshotTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -439,6 +439,11 @@ public sealed class CoreEngineHost : IDisposable
                 result["key"] = TargetKey(item);
                 var members = Items(Get(item, "Members")).ToArray();
                 var checkList = members.Length > 0 ? members : new[] { item };
+                if (checkList.OfType<DeviceViewModel>().Any(d => d.NetworkRecoveryExhausted))
+                {
+                    result["NetworkRecoveryExhausted"] = true;
+                    result["FailureMessage"] = BackendFailureFormatter.Format(BackendFailureFormatter.NetworkRecoveryExhausted);
+                }
                 result["HasRaopDiscoveryRecord"] = checkList.All(m => DeviceHasRaopCapability(m, TargetKey(m)));
                 result["HasAirPlayDiscoveryRecord"] = checkList.All(m => Equals(GetAny(m, "HasAirPlayDiscoveryRecord"), true));
                 result["PreferredBackendHintIsRaop"] = checkList.All(m => Equals(GetAny(m, "PreferredBackendHintIsRaop"), true));
@@ -599,22 +604,36 @@ public sealed class CoreEngineHost : IDisposable
                     }
                 }
             }
+            else if (op == "diagnosticDates")
+            {
+                bool english = ReadLanguageIsEnglish(request);
+                string path = _diagnostics.BackendLogPath;
+                var dates = await Task.Run(() => DiagnosticsLog.Dates(path, english));
+                Send(new { kind = "reply", id, ok = true, dates });
+                return;
+            }
             else if (op == "exportDiagnostics")
             {
                 bool english = ReadLanguageIsEnglish(request);
-                string targetPath = request.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.String
-                    ? v.GetString() ?? ""
-                    : "";
+                var options = request.GetProperty("value");
+                string? targetPath = options.GetProperty("path").GetString();
+                string? date = options.GetProperty("date").GetString();
+                DateOnly? selected = date == null ? null : DateOnly.ParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
                 if (string.IsNullOrWhiteSpace(targetPath))
                     throw new InvalidOperationException("未指定导出路径");
 
                 Private(_license, "AuthorizeForTesting");
                 var licenseSnapshot = _license.Current;
                 string? summary = await _diagnostics.CollectSessionSummaryAsync(CancellationToken.None);
-                string writtenPath = _diagnostics.WriteReport(licenseSnapshot, targetPath, summary);
-                string report = File.ReadAllText(writtenPath, Encoding.UTF8);
-                report = SanitizeDiagnosticsReport(report, english);
-                File.WriteAllText(writtenPath, report, new UTF8Encoding(false));
+                string writtenPath = Path.GetFullPath(targetPath);
+                string logPath = _diagnostics.BackendLogPath;
+                string report = _diagnostics.BuildReport(licenseSnapshot, summary);
+                var header = DiagnosticsHeader(english, date);
+                await Task.Run(() => {
+                    string logs = DiagnosticsLog.Collect(logPath, english, selected);
+                    string output = SanitizeDiagnosticsReport(header, report + Environment.NewLine + logs, english);
+                    File.WriteAllText(writtenPath, output, new UTF8Encoding(false));
+                });
                 Send(new { kind = "reply", id, ok = true, path = writtenPath });
                 Snapshot();
                 return;
@@ -1042,15 +1061,15 @@ public sealed class CoreEngineHost : IDisposable
         });
     }
 
-    private string SanitizeDiagnosticsReport(string report, bool english)
+    private List<string> DiagnosticsHeader(bool english, string? date)
     {
-        var lines = report.Replace("\r\n", "\n").Split('\n');
-        var cleaned = new List<string>(lines.Length + 12);
+        var cleaned = new List<string>();
         string prefLabel = _protocolPreference switch { 1 => "AirPlay 1 (RAOP)", 2 => "AirPlay 2", _ => "Auto" };
         cleaned.Add("[AirStereo2 Summary]");
         cleaned.Add($"Protocol Preference: {prefLabel}");
         cleaned.Add($"Output Sample Rate: {_sampleRateHz} Hz");
         cleaned.Add($"Log Timezone: {(english ? "UTC (en-US)" : "北京时间 UTC+08:00 (zh-CN)")}");
+        cleaned.Add($"Log date: {date ?? "all available dates"} (device and session details reflect export time)");
         if (!string.IsNullOrEmpty(_activeSessionProtocol) || !string.IsNullOrEmpty(_activeSessionProfile))
             cleaned.Add($"Active Session: {_activeSessionProtocol} / {_activeSessionCodec} (profile={_activeSessionProfile})");
         try
@@ -1072,11 +1091,17 @@ public sealed class CoreEngineHost : IDisposable
                     return _nativeSupportsAirPlay2.TryGetValue(mk, out bool n) ? n : Equals(Get(m, "SupportsAirPlay2"), true);
                 });
                 bool raop = checkList.All(m => DeviceHasRaopCapability(m, TargetKey(m)));
-                cleaned.Add($"Device: {dName} | Model={dModel} | IP={dIp} | AirPlay2={ap2} | RAOP={raop}");
+                cleaned.Add($"Device: {DiagnosticsRedactor.Field(dName)} | Model={DiagnosticsRedactor.Field(dModel)} | IP={dIp} | AirPlay2={ap2} | RAOP={raop}");
             }
         }
         catch { }
         cleaned.Add("");
+        return cleaned;
+    }
+
+    private static string SanitizeDiagnosticsReport(List<string> cleaned, string report, bool english)
+    {
+        var lines = report.Replace("\r\n", "\n").Split('\n');
         bool licenseReplaced = false;
         foreach (string raw in lines)
         {
@@ -1096,7 +1121,7 @@ public sealed class CoreEngineHost : IDisposable
             }
             cleaned.Add(ConvertTimestampsForLanguage(line, english));
         }
-        return string.Join(Environment.NewLine, cleaned);
+        return DiagnosticsRedactor.Redact(string.Join(Environment.NewLine, cleaned));
     }
 
     private static void MigrateLegacyDataFiles()

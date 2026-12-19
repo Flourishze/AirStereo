@@ -178,7 +178,8 @@ public class HomeViewModel : ObservableObject, IDisposable
 				list.Add("Discovery projections:");
 				foreach (DiscoveredDeviceInfo value in _discoveryProjections.Values)
 				{
-					list.Add($"{value.InstanceName}: service={(value.IsAirPlay ? "AirPlay" : "RAOP")}; model={value.Model}; authoritative-grouping={value.IsAirPlay || value.HasAuthoritativeGrouping}; tsid={value.TightSyncId}; gpn={value.GroupPublicName}; airplay2={value.SupportsAirPlay2}");
+					string leader = value.HasGroupLeader ? value.IsGroupLeader.ToString() : "unknown";
+					list.Add($"{DiagnosticsRedactor.Field(value.InstanceName)}: service={(value.IsAirPlay ? "AirPlay" : "RAOP")}; model={DiagnosticsRedactor.Field(value.Model)}; ip={value.IPAddress}; port={value.Port}; leader={leader}; authoritative-grouping={value.IsAirPlay || value.HasAuthoritativeGrouping}; tsid={DiagnosticsRedactor.Field(value.TightSyncId)}; gpn={DiagnosticsRedactor.Field(value.GroupPublicName)}; airplay2={value.SupportsAirPlay2}");
 				}
 				if (Application.Current == null || ((DispatcherObject)Application.Current).Dispatcher.CheckAccess())
 				{
@@ -186,7 +187,7 @@ public class HomeViewModel : ObservableObject, IDisposable
 					foreach (DeviceViewModel item in Devices.Where((DeviceViewModel device) => device.IsHomePodFamily))
 					{
 						int count = FindNativeStereoPairMembers(Devices, item).Count;
-						list.Add($"{item.Name}: airplay-record={item.HasAirPlayDiscoveryRecord}; raop-record={item.HasRaopDiscoveryRecord}; tsid={item.TightSyncId}; native-pair-members={count}; grouped={FindNativeStereoGroup(item) != null}; evidence-source={item.GroupingEvidenceSource}; observed={item.GroupingObservedAt:O}; expires={item.GroupingExpiresAt:O}; fresh={item.HasFreshGroupingEvidence(DateTimeOffset.UtcNow)}");
+						list.Add($"{DiagnosticsRedactor.Field(item.Name)}: airplay-record={item.HasAirPlayDiscoveryRecord}; raop-record={item.HasRaopDiscoveryRecord}; tsid={DiagnosticsRedactor.Field(item.TightSyncId)}; native-pair-members={count}; grouped={FindNativeStereoGroup(item) != null}; evidence-source={DiagnosticsRedactor.Field(item.GroupingEvidenceSource)}; observed={item.GroupingObservedAt:O}; expires={item.GroupingExpiresAt:O}; fresh={item.HasFreshGroupingEvidence(DateTimeOffset.UtcNow)}");
 					}
 				}
 				return string.Join(Environment.NewLine, list);

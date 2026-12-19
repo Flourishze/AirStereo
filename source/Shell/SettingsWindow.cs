@@ -461,14 +461,56 @@ internal sealed class SettingsWindow : Window
             var btn = Control<Button>("ExportDiagnostics");
             btn.IsEnabled = false;
             try {
-                var nowForName = WinUiLanguage.English
+                bool english = WinUiLanguage.English;
+                string language = english ? "en-US" : "zh-CN";
+                var available = await client.SendReply("diagnosticDates", name: language);
+                if (closed || !available.HasValue) return;
+                var dates = available.Value.List("dates").Select(d => d.GetString()!).ToArray();
+                var nowForName = english
                     ? DateTimeOffset.UtcNow
                     : DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8));
-                string defaultName = $"airstereo2-diagnostics-{nowForName:yyyyMMdd-HHmmss}.txt";
-                string title = WinUiLanguage.English ? "Save diagnostics report" : "保存故障诊断报告";
-                string? picked = WinUiNative.PickSaveTextFile(hwnd, title, defaultName, WinUiLanguage.English);
+                string today = nowForName.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                var day = new ComboBox {
+                    Header = WinUiLanguage.T("故障日期（北京时间）"),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ItemsSource = dates.Select(d => d == today ? $"{d} · {WinUiLanguage.T("今天")}" : d).ToArray(),
+                    SelectedIndex = dates.Length > 0 ? Math.Max(0, Array.IndexOf(dates, today)) : -1,
+                    Visibility = dates.Length > 0 ? Visibility.Visible : Visibility.Collapsed
+                };
+                var choose = new ContentDialog {
+                    XamlRoot = view.XamlRoot,
+                    Title = WinUiLanguage.T("导出故障日志"),
+                    Content = new StackPanel {
+                        Spacing = 14,
+                        Children = {
+                            new TextBlock {
+                                TextWrapping = TextWrapping.Wrap,
+                                Text = WinUiLanguage.T(dates.Length > 0
+                                    ? "建议只导出问题发生当天的日志。如果不确定日期，或问题跨越多天，可以导出全部日志。"
+                                    : "暂无可按日期选择的日志。仍可导出当前诊断信息和本机留存的全部日志。")
+                            },
+                            day,
+                            new TextBlock {
+                                TextWrapping = TextWrapping.Wrap,
+                                Text = WinUiLanguage.T("导出时将自动隐藏设备名称、网络地址及其他个人信息，保留故障排查所需的技术信息。")
+                            }
+                        }
+                    },
+                    PrimaryButtonText = dates.Length > 0 ? WinUiLanguage.T("导出当天") : "",
+                    SecondaryButtonText = WinUiLanguage.T("导出全部"),
+                    CloseButtonText = WinUiLanguage.T("取消"),
+                    DefaultButton = dates.Length > 0 ? ContentDialogButton.Primary : ContentDialogButton.Secondary
+                };
+                var choice = await UiDialogs.Show(choose);
+                if (closed || choice == ContentDialogResult.None) return;
+                if (choice == ContentDialogResult.Primary && day.SelectedIndex < 0) return;
+                string? date = choice == ContentDialogResult.Primary ? dates[day.SelectedIndex] : null;
+                string scope = date?.Replace("-", "") ?? "all";
+                string defaultName = FormattableString.Invariant($"airstereo2-diagnostics-{scope}-{nowForName:yyyyMMdd-HHmmss}.txt");
+                string title = english ? "Save diagnostics report" : "保存故障诊断报告";
+                string? picked = WinUiNative.PickSaveTextFile(hwnd, title, defaultName, english);
                 if (string.IsNullOrWhiteSpace(picked) || closed) return;
-                var reply = await client.SendReply("exportDiagnostics", name: WinUiLanguage.English ? "en-US" : "zh-CN", value: picked);
+                var reply = await client.SendReply("exportDiagnostics", name: language, value: new { path = picked, date });
                 string saved = reply?.Text("path") ?? "";
                 if (!closed && !string.IsNullOrWhiteSpace(saved)) {
                     var dialog = new ContentDialog {

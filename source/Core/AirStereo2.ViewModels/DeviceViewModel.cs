@@ -256,6 +256,8 @@ public class DeviceViewModel : ObservableObject, IDisposable
 
 	private string? _lastFailureRawReason;
 
+	internal bool NetworkRecoveryExhausted => IsFailed && _lastFailureRawReason == BackendFailureFormatter.NetworkRecoveryExhausted;
+
 	private string? _failureResourceKey;
 
 	private string? _networkHintCode;

@@ -1,6 +1,7 @@
 mod capture;
 mod commands;
 mod events;
+mod recovery;
 mod resolver;
 
 use airplay_audio::{AudioStreamer, RtpTarget, StreamerHealthSnapshot, TimingAnchor};
@@ -14,6 +15,7 @@ use base64::Engine as _;
 use capture::WasapiLoopbackCapture;
 use commands::{parse_command, BackendCommand};
 use events::EventEmitter;
+use recovery::{Cause, RecoverySession};
 use resolver::DeviceResolver;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,13 +54,10 @@ impl EqState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PreemptedSession {
-    endpoints: Vec<FrontendEndpointSelection>,
-    preempted_at: Instant,
-    last_attempt_at: Option<Instant>,
-    takeover_num: u32,
-    attempts: u32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    Normal,
+    NetworkRecovery,
 }
 
 /// Adaptive PTP playout lead controller (exact match to decompiled `session/tick.c L1452-2450`
@@ -845,7 +844,7 @@ fn init_logging() -> (Option<PathBuf>, Option<tracing_appender::non_blocking::Wo
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (data_dir, _log_guard) = init_logging();
-    tracing::info!("AirStereo2.Engine 1.1.3 (open-rust) starting");
+    tracing::info!(concat!("AirStereo2.Engine ", env!("CARGO_PKG_VERSION"), " (open-rust) starting"));
 
     let emitter = Arc::new(EventEmitter::new());
     emitter.emit_banner();
@@ -864,7 +863,6 @@ async fn main() -> anyhow::Result<()> {
     let mut standby_enabled = false;
     let mut standby_timeout_mins: u32 = 120;
     let mut auto_recovery = true;
-    let mut pending_pins: HashMap<String, String> = HashMap::new();
     let mut pending_passwords: HashMap<String, String> = HashMap::new();
     let mut pending_auth: Option<PendingAuthState> = None;
     let mut pending_codec_confirm: Option<Vec<FrontendEndpointSelection>> = None;
@@ -889,7 +887,8 @@ async fn main() -> anyhow::Result<()> {
         capture: None,
         streamer: None,
     };
-    let mut preempted_session: Option<PreemptedSession> = None;
+    let mut recovery: Option<RecoverySession> = None;
+    let mut queued_commands = VecDeque::new();
     let mut recent_takeover: Option<(Instant, u32)> = None;
     let mut adaptive_ptp = AdaptivePtpLeadController::default();
     let mut auto_resync = AutoResyncPolicy::default();
@@ -948,7 +947,7 @@ async fn main() -> anyhow::Result<()> {
                             tracing::warn!(
                                 "Encrypted control EOF observed for {preempt_ip} (source=event-channel-preemption)"
                             );
-                            preempted_session = handle_ap2_disconnect(
+                            recovery = handle_ap2_disconnect(
                                 &emitter, &mut active, &mut recent_takeover, preempt_ip, auto_recovery, "event-channel",
                             ).await;
                             auto_resync.reset();
@@ -992,7 +991,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                let mut dead_ip: Option<(IpAddr, String)> = None;
+                let mut dead_ip = None;
                 let mut latest_rtt_ms: Option<u32> = None;
                 for (&ip, conn) in active.ap2_conns.iter_mut() {
                     // A volume poll owns the same RTSP stream. Defer this tick's
@@ -1036,14 +1035,15 @@ async fn main() -> anyhow::Result<()> {
                                 "Encrypted control error for {ip} (eof={}, reason={reason})",
                                 is_encrypted_control_eof(&reason)
                             );
-                            dead_ip = Some((ip, reason));
+                            dead_ip = Some((ip, matches!(e, AirPlayError::Timeout(_))));
                             break;
                         }
                     }
                 }
-                if let Some((ip, _)) = dead_ip {
-                    preempted_session = handle_ap2_disconnect(
-                        &emitter, &mut active, &mut recent_takeover, ip, auto_recovery, "feedback-error",
+                if let Some((ip, timed_out)) = dead_ip {
+                    recovery = handle_ap2_disconnect(
+                        &emitter, &mut active, &mut recent_takeover, ip, auto_recovery,
+                        if timed_out { "feedback-timeout" } else { "feedback-error" },
                     ).await;
                     auto_resync.reset();
                     continue;
@@ -1104,7 +1104,7 @@ async fn main() -> anyhow::Result<()> {
                         render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                         &eq_state, standby_enabled, standby_timeout_mins,
                         capture_enabled, &capture_device_id,
-                        &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                        ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                         &mut pending_codec_confirm, &recv_event_tx,
                     ).await;
                     adaptive_ptp.reset(active.playout_ms);
@@ -1139,67 +1139,73 @@ async fn main() -> anyhow::Result<()> {
                     active.stop_all().await;
                 }
             }
-            _ = recovery_tick.tick(), if auto_recovery && !active.is_active() && preempted_session.is_some() => {
-                if let Some(mut ps) = preempted_session.clone() {
-                    let now = Instant::now();
-                    let elapsed = now.duration_since(ps.preempted_at);
-                    let past_cooldown = ps
-                        .last_attempt_at
-                        .map(|t| now.duration_since(t) >= Duration::from_secs(3))
-                        .unwrap_or(true);
-                    if ps.attempts >= 5 {
-                        tracing::info!("Automatic receiver recovery exhausted 5 attempts; waiting for manual reclaim.");
-                        for ep in &ps.endpoints {
-                            emitter.status("FAILED", &ep.ip, Some("HomePod is playing from another AirPlay device; connect again to take it back"));
-                        }
-                        preempted_session = None;
-                    } else if past_cooldown && elapsed >= Duration::from_secs(1) {
-                        // Immediate reclaim after 1s regardless of phone playback when AUTO_RECEIVER_RECOVERY is enabled
-                        // (matches decompiled 1s reconnect schedule + user's explicit immediate-reclaim requirement).
-                        ps.attempts += 1;
-                        ps.last_attempt_at = Some(now);
-                        tracing::info!(
-                            "Automatic receiver recovery reclaiming {} target(s) (takeover {}/3, attempt {}/5)",
-                            ps.endpoints.len(),
-                            ps.takeover_num,
-                            ps.attempts
-                        );
-                        for ep in &ps.endpoints {
-                            emitter.status("RECONNECTING", &ep.ip, None);
-                        }
-                        let lat_override = calibration_latency_ms.or(profile_latency_ms);
-                        while recv_event_rx.try_recv().is_ok() {}
-                        connect_endpoints(
-                            &emitter, &resolver, &mut active, &mut session_seq,
-                            ps.endpoints.clone(), requested_codec, requested_sample_rate,
-                            render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
-                            &eq_state, standby_enabled, standby_timeout_mins,
-                            capture_enabled, &capture_device_id,
-                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
-                            &mut pending_codec_confirm, &recv_event_tx,
-                        ).await;
-                        if active.is_active() {
-                            tracing::info!("Automatic receiver recovery succeeded!");
-                            // Stamp reclaim time so the 30s 3-takeover window counts from reclaim (`lifecycle.c:L5709`)
-                            recent_takeover = Some((Instant::now(), ps.takeover_num));
-                            adaptive_ptp.reset(active.playout_ms);
-                            preempted_session = None;
-                        } else {
-                            for ep in &ps.endpoints {
-                                emitter.preempted(&ep.ip, ps.takeover_num.min(3), 3);
-                                emitter.status("RECONNECTING", &ep.ip, None);
-                            }
-                            preempted_session = Some(ps);
-                        }
+            _ = recovery_tick.tick(), if auto_recovery && !active.is_active() && recovery.is_some() && queued_commands.is_empty() => {
+                let started = Instant::now();
+                if !recovery.as_ref().is_some_and(|s| s.due(started)) { continue; }
+                let mut session = recovery.take().unwrap();
+                session.attempts += 1;
+                let network = session.cause == Cause::Network;
+                tracing::info!("Automatic recovery {:?}: {} target(s), attempt {}/5",
+                    session.cause, session.endpoints.len(), session.attempts);
+                session.status(&emitter, "RECONNECTING", None);
+                while recv_event_rx.try_recv().is_ok() {}
+                let connect = connect_endpoints(
+                    &emitter, &resolver, &mut active, &mut session_seq,
+                    session.endpoints.clone(), requested_codec, requested_sample_rate,
+                    render_delay_ms, calibration_latency_ms.or(profile_latency_ms), calibration_session_max_ms, vernier_offset_ms,
+                    &eq_state, standby_enabled, standby_timeout_mins, capture_enabled, &capture_device_id,
+                    if network { ConnectMode::NetworkRecovery } else { ConnectMode::Normal },
+                    &mut pending_passwords, &mut pending_auth, &data_dir, &mut pending_codec_confirm, &recv_event_tx,
+                );
+                if network {
+                    if !recovery::network_attempt(&session, &mut lines, &mut queued_commands, connect).await {
+                        active.stop_all_local().await;
+                        active.endpoints.clear();
+                        session.status(&emitter, "DISCONNECTED", None);
+                        tracing::info!("Network recovery cancelled during setup");
+                        continue;
                     }
+                } else {
+                    connect.await;
+                }
+                if active.is_active() && (!network || active.streamer.is_some()) {
+                    tracing::info!("Automatic recovery {:?} succeeded", session.cause);
+                    if let Cause::Takeover(n) = session.cause {
+                        recent_takeover = Some((Instant::now(), n));
+                    }
+                    adaptive_ptp.reset(active.playout_ms);
+                    continue;
+                }
+                active.stop_all_local().await;
+                active.endpoints.clear();
+                if pending_auth.is_some() || pending_codec_confirm.is_some() { continue; }
+                if session.retry(started, Instant::now()) {
+                    if let Cause::Takeover(n) = session.cause {
+                        for ep in &session.endpoints { emitter.preempted(&ep.ip, n.min(3), 3); }
+                    }
+                    session.status(&emitter, "RECONNECTING", None);
+                    recovery = Some(session);
+                } else {
+                    tracing::warn!("Automatic recovery {:?} exhausted 5 attempts", session.cause);
+                    let reason = if network { "NETWORK_RECOVERY_EXHAUSTED" }
+                        else { "HomePod is playing from another AirPlay device; connect again to take it back" };
+                    session.status(&emitter, "FAILED", Some(reason));
                 }
             }
-            next = lines.next_line() => {
+            next = async {
+                if let Some(line) = queued_commands.pop_front() { Ok(Some(line)) }
+                else { lines.next_line().await }
+            } => {
                 let Ok(Some(line)) = next else { break };
                 if let Some(summary) = command_log_summary(&line) {
                     tracing::info!("Command: {summary}");
                 }
-                match parse_command(&line) {
+                let command = parse_command(&line);
+                if recovery.as_ref().is_some_and(|s| s.cause == Cause::Network && s.cancelled_by(&command)) {
+                    recovery.take().unwrap().status(&emitter, "DISCONNECTED", None);
+                    tracing::info!("Pending network recovery cancelled");
+                }
+                match command {
                     BackendCommand::IpcFormatJson3 => emitter.enable_json_v3(),
                     BackendCommand::DeviceHint(hint) => resolver.seed_frontend_hint(&hint),
                     BackendCommand::Codec(c) => {
@@ -1221,7 +1227,7 @@ async fn main() -> anyhow::Result<()> {
                                     render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                     &eq_state, standby_enabled, standby_timeout_mins,
                                     capture_enabled, &capture_device_id,
-                                    &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                    ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                     &mut pending_codec_confirm, &recv_event_tx,
                                 ).await;
                                 adaptive_ptp.reset(active.playout_ms);
@@ -1249,7 +1255,7 @@ async fn main() -> anyhow::Result<()> {
                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins,
                                 capture_enabled, &capture_device_id,
-                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                 &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
@@ -1380,12 +1386,12 @@ async fn main() -> anyhow::Result<()> {
                     BackendCommand::AutoReceiverRecovery(flag) => {
                         auto_recovery = flag;
                         if !flag {
-                            preempted_session = None;
+                            recovery = None;
                         }
                         tracing::info!("Automatic receiver recovery set to {auto_recovery}");
                     }
                     BackendCommand::RecoverNow => {
-                        if let Some(ps) = preempted_session.take() {
+                        if let Some(ps) = recovery.take() {
                             tracing::info!("RECOVER_NOW received; immediately reclaiming {} target(s)", ps.endpoints.len());
                             for ep in &ps.endpoints {
                                 emitter.status("RECONNECTING", &ep.ip, None);
@@ -1398,14 +1404,14 @@ async fn main() -> anyhow::Result<()> {
                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins,
                                 capture_enabled, &capture_device_id,
-                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                 &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
                         }
                     }
                     BackendCommand::CancelRecovery => {
-                        if let Some(ps) = preempted_session.take() {
+                        if let Some(ps) = recovery.take() {
                             for ep in &ps.endpoints {
                                 emitter.status("DISCONNECTED", &ep.ip, None);
                             }
@@ -1414,7 +1420,6 @@ async fn main() -> anyhow::Result<()> {
                         tracing::info!("CANCEL_RECOVERY cleared pending recovery state");
                     }
                     BackendCommand::Pin(ip, pin) => {
-                        pending_pins.insert(ip.clone(), pin.clone());
                         let mut resume_endpoints: Option<Vec<FrontendEndpointSelection>> = None;
                         if let Some(auth) = pending_auth.as_mut() {
                             if let Some(pin_session) = auth.pending_pin_sessions.remove(&ip) {
@@ -1429,7 +1434,6 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                     Err(AirPlayError::PinRejected(msg)) => {
                                         tracing::warn!("PIN pairing rejected by {ip}: {msg}");
-                                        pending_pins.remove(&ip);
                                         emitter.emit("Auth", "PIN_FAILED", json!({ "ip": ip }), &ip);
                                         if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
                                             pending_auth = None;
@@ -1437,7 +1441,6 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                     Err(e) => {
                                         tracing::error!("PIN pairing error for {ip}: {e}");
-                                        pending_pins.remove(&ip);
                                         emitter.status("FAILED", &ip, Some(&e.to_string()));
                                         if auth.pending_pin_sessions.is_empty() && auth.pending_password_ips.is_empty() {
                                             pending_auth = None;
@@ -1460,7 +1463,7 @@ async fn main() -> anyhow::Result<()> {
                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins,
                                 capture_enabled, &capture_device_id,
-                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                 &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
@@ -1494,7 +1497,7 @@ async fn main() -> anyhow::Result<()> {
                                                 render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                                                 &eq_state, standby_enabled, standby_timeout_mins,
                                                 capture_enabled, &capture_device_id,
-                                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                                ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                                 &mut pending_codec_confirm, &recv_event_tx,
                                             ).await;
                                             adaptive_ptp.reset(active.playout_ms);
@@ -1598,7 +1601,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     BackendCommand::Add(ip_str) => {
-                        preempted_session = None;
+                        recovery = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
                         let incoming = vec![FrontendEndpointSelection {
@@ -1615,13 +1618,13 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                             &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
                     BackendCommand::AddHinted(sel) => {
-                        preempted_session = None;
+                        recovery = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
                         let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), vec![sel]);
@@ -1633,13 +1636,13 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                             &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
                     BackendCommand::AddGroup(ips) => {
-                        preempted_session = None;
+                        recovery = None;
                         recent_takeover = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
@@ -1656,13 +1659,13 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                             &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
                     }
                     BackendCommand::AddGroupHinted(incoming) => {
-                        preempted_session = None;
+                        recovery = None;
                         pending_codec_confirm = None;
                         while recv_event_rx.try_recv().is_ok() {}
                         let endpoints = merge_session_endpoints(&active.endpoints, pending_auth.as_ref(), incoming);
@@ -1674,7 +1677,7 @@ async fn main() -> anyhow::Result<()> {
                             render_delay_ms, lat_override, calibration_session_max_ms, vernier_offset_ms,
                             &eq_state, standby_enabled, standby_timeout_mins,
                             capture_enabled, &capture_device_id,
-                            &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                            ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                             &mut pending_codec_confirm, &recv_event_tx,
                         ).await;
                         adaptive_ptp.reset(active.playout_ms);
@@ -1705,10 +1708,10 @@ async fn main() -> anyhow::Result<()> {
                                 else { resume_auth = Some(auth.endpoints.clone()); }
                             }
                         }
-                        if let Some(ps) = &mut preempted_session {
+                        if let Some(ps) = &mut recovery {
                             ps.endpoints.retain(|e| e.ip != ip_str);
                             if ps.endpoints.is_empty() {
-                                preempted_session = None;
+                                recovery = None;
                             }
                         }
                         if let Ok(ip) = ip_str.parse::<IpAddr>() {
@@ -1728,7 +1731,7 @@ async fn main() -> anyhow::Result<()> {
                                 requested_codec, requested_sample_rate, render_delay_ms,
                                 calibration_latency_ms.or(profile_latency_ms), calibration_session_max_ms, vernier_offset_ms,
                                 &eq_state, standby_enabled, standby_timeout_mins, capture_enabled, &capture_device_id,
-                                &pending_pins, &mut pending_passwords, &mut pending_auth, &data_dir,
+                                ConnectMode::Normal, &mut pending_passwords, &mut pending_auth, &data_dir,
                                 &mut pending_codec_confirm, &recv_event_tx,
                             ).await;
                             adaptive_ptp.reset(active.playout_ms);
@@ -1736,7 +1739,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     BackendCommand::RemoveAll => {
                         pending_codec_confirm = None;
-                        preempted_session = None;
+                        recovery = None;
                         recent_takeover = None;
                         pending_auth = None;
                         let ips: Vec<IpAddr> = active.ap2_conns.keys().chain(active.raop_conns.keys()).copied().collect();
@@ -1786,7 +1789,7 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or((0, 0, String::new()));
                         let summary = json!({
                             "schema": 1,
-                            "engine": "AirStereo2.Engine 1.1.3 (open-rust)",
+                            "engine": concat!("AirStereo2.Engine ", env!("CARGO_PKG_VERSION"), " (open-rust)"),
                             "session_id": active.id,
                             "active": active.is_active(),
                             "profile": active.profile,
@@ -1868,7 +1871,7 @@ async fn trigger_preemption(
     trigger_ip: IpAddr,
     auto_recovery: bool,
     takeover_num: u32,
-) -> Option<PreemptedSession> {
+) -> Option<RecoverySession> {
     let saved_endpoints = if !active.endpoints.is_empty() {
         active.endpoints.clone()
     } else {
@@ -1905,35 +1908,12 @@ async fn trigger_preemption(
         return None;
     }
 
-    if !auto_recovery {
-        // Auto-reconnect unchecked: pause and prompt user to choose ("立即抢回连接" / dismiss);
-        // keep PreemptedSession saved so RECOVER_NOW can immediately reclaim on user click.
-        for ep in &saved_endpoints {
-            emitter.preempted(&ep.ip, takeover_num.min(3), 3);
-            emitter.status("DISCONNECTED", &ep.ip, None);
-        }
-        return Some(PreemptedSession {
-            endpoints: saved_endpoints,
-            preempted_at: Instant::now(),
-            last_attempt_at: None,
-            takeover_num,
-            attempts: 0,
-        });
-    }
-
-    // Auto-reconnect checked (takeover 1/3 or 2/3): emit PREEMPTED + RECONNECTING and reclaim in 1.0s (`tick.c:L5643-5675, L7993`)
+    // Keep takeover targets for RECOVER_NOW even if automatic reclaim is disabled.
     for ep in &saved_endpoints {
         emitter.preempted(&ep.ip, takeover_num.min(3), 3);
-        emitter.status("RECONNECTING", &ep.ip, None);
+        emitter.status(if auto_recovery { "RECONNECTING" } else { "DISCONNECTED" }, &ep.ip, None);
     }
-
-    Some(PreemptedSession {
-        endpoints: saved_endpoints,
-        preempted_at: Instant::now(),
-        last_attempt_at: None,
-        takeover_num,
-        attempts: 0,
-    })
+    Some(RecoverySession::new(saved_endpoints, Cause::Takeover(takeover_num)))
 }
 
 async fn handle_ap2_disconnect(
@@ -1943,36 +1923,40 @@ async fn handle_ap2_disconnect(
     ip: IpAddr,
     auto_recovery: bool,
     source: &str,
-) -> Option<PreemptedSession> {
+) -> Option<RecoverySession> {
     let port = match active.ap2_conns.get(&ip) {
         Some(c) => c.lock().await.device.airplay_port,
         None => 7000,
     };
-    // Probe reachability before claiming external takeover:
-    // If GET /info fails (network unreachable / timeout), it is a LAN/Wi-Fi disconnect, NOT a takeover.
-    match probe_receiver_info(ip, port).await {
-        Ok((model, external_active)) => {
+    // A fresh probe can succeed immediately after a feedback timeout. Reachability
+    // alone in that case is not evidence that another sender took over.
+    let reason = match probe_receiver_info(ip, port).await {
+        Ok((model, external_active)) if external_active || source != "feedback-timeout" => {
             tracing::warn!(
                 "Disconnect reachability probe OK for {ip}:{port} (source={source}, model={model}, external_active={external_active}); treating as external takeover"
             );
             let next_takeover = next_takeover_count(recent_takeover);
-            trigger_preemption(emitter, active, ip, auto_recovery, next_takeover).await
+            return trigger_preemption(emitter, active, ip, auto_recovery, next_takeover).await;
         }
+        Ok(_) => format!("feedback timeout for {ip}; receiver reachable again"),
         Err(probe_err) => {
             tracing::warn!(
                 "Disconnect reachability probe FAILED for {ip}:{port} (source={source}): {probe_err}; treating as network disconnect (NOT takeover)"
             );
-            let saved_endpoints = active.endpoints.clone();
-            // Network is already confirmed unreachable; stop local pipelines immediately
-            // without waiting for serial RTSP TEARDOWN timeouts on dead sockets.
-            active.stop_all_local().await;
-            active.endpoints.clear();
-            let reason = format!("TCP probe failed: device unreachable on network ({probe_err})");
-            for ep in &saved_endpoints {
-                emitter.status("FAILED", &ep.ip, Some(&reason));
-            }
-            None
+            format!("TCP probe failed: device unreachable on network ({probe_err})")
         }
+    };
+    let endpoints = std::mem::take(&mut active.endpoints);
+    active.stop_all_local().await;
+    if endpoints.is_empty() { return None; }
+    let session = RecoverySession::new(endpoints, Cause::Network);
+    if auto_recovery {
+        tracing::info!("Network interruption ({reason}); scheduling group recovery");
+        session.status(emitter, "RECONNECTING", None);
+        Some(session)
+    } else {
+        session.status(emitter, "FAILED", Some(&reason));
+        None
     }
 }
 
@@ -2071,7 +2055,7 @@ async fn connect_endpoints(
     standby_timeout_mins: u32,
     capture_enabled: bool,
     capture_device_id: &Option<String>,
-    _pins: &HashMap<String, String>,
+    mode: ConnectMode,
     passwords: &mut HashMap<String, String>,
     pending_auth: &mut Option<PendingAuthState>,
     data_dir: &Option<PathBuf>,
@@ -2117,6 +2101,13 @@ async fn connect_endpoints(
         (sel.is_raop || desc.raop_port.is_some()) && !desc.supports_airplay2()
     };
     let use_raop = resolved.iter().all(|(sel, _, desc)| classic(sel, desc));
+    // FAILED causes the UI to unsubscribe and send REMOVE. Keep retries private
+    // until every original AirPlay 2 member and the audio pipeline are ready.
+    let recovering = mode == ConnectMode::NetworkRecovery;
+    if recovering && (resolved.len() != endpoints.len() || resolved.iter().any(|(s, _, d)| classic(s, d))) {
+        tracing::warn!("Network recovery: incomplete AirPlay 2 group");
+        return;
+    }
     if !use_raop && resolved.iter().any(|(sel, _, desc)| classic(sel, desc)) {
         for (sel, ip, _) in &resolved {
             if !active.ap2_conns.contains_key(ip) && !active.raop_conns.contains_key(ip) {
@@ -2131,6 +2122,7 @@ async fn connect_endpoints(
     active.id = *session_seq;
 
     let Ok((control_sock, local_control_port)) = AudioStreamer::bind_control_socket() else {
+        if recovering { tracing::warn!("Network recovery: UDP control port unavailable"); return; }
         for (sel, _, _) in &resolved {
             emitter.status("FAILED", &sel.ip, Some("Failed to bind local UDP control port"));
         }
@@ -2251,6 +2243,7 @@ async fn connect_endpoints(
             }
             Err(e) => {
                 tracing::error!("PTP master start failed (UDP 319/320): {e}");
+                if recovering { return; }
                 for (sel, _, _) in &resolved {
                     emitter.status("FAILED", &sel.ip, Some(&format!("PTP start failed: {e}")));
                 }
@@ -2261,8 +2254,10 @@ async fn connect_endpoints(
         active.ptp = Some(ptp);
         let group_uuid = random_uuid_v4_upper();
 
-        for (sel, _, _) in &resolved {
-            emitter.status("CONNECTING", &sel.ip, None);
+        if !recovering {
+            for (sel, _, _) in &resolved {
+                emitter.status("CONNECTING", &sel.ip, None);
+            }
         }
 
         // Take any already-paired connections (e.g. just completed PIN Pair-Setup + Pair-Verify)
@@ -2289,7 +2284,8 @@ async fn connect_endpoints(
                 let mut last_err: Option<AirPlayError> = None;
                 let mut pre_conn_opt = pre_conn;
 
-                for attempt in 1..=3u32 {
+                let max_attempts = if recovering { 1 } else { 3u32 };
+                for attempt in 1..=max_attempts {
                     let (lat_min_s, lat_max_s) = compute_protocol_window_samples(
                         &desc.model,
                         cur_fmt.codec,
@@ -2316,7 +2312,7 @@ async fn connect_endpoints(
                                 return (sel, ip, Ap2JoinOutcome::NeedPin(pin_sess));
                             }
                             Err(e) => {
-                                if attempt < 3 && is_transient_takeover_error(&e) {
+                                if attempt < max_attempts && is_transient_takeover_error(&e) {
                                     tracing::warn!(
                                         "Transient connect error for {} (attempt {}/3): {e}; retrying...",
                                         sel.ip,
@@ -2382,7 +2378,7 @@ async fn connect_endpoints(
                     match setup_res {
                         Ok(res) => return (sel, ip, Ap2JoinOutcome::Connected(conn, res, cur_sr)),
                         Err(e) => {
-                            if attempt < 3 && is_transient_takeover_error(&e) {
+                            if attempt < max_attempts && is_transient_takeover_error(&e) {
                                 tracing::warn!(
                                     "Transient setup/takeover error for {} (attempt {}/3): {e}; retrying...",
                                     sel.ip,
@@ -2422,8 +2418,10 @@ async fn connect_endpoints(
                     active.ap2_conns.insert(ip, Arc::new(tokio::sync::Mutex::new(conn)));
                     connected_ips.push(sel.ip.clone());
                     connected_endpoints.push(sel.clone());
-                    emitter.status("CONNECTED", &sel.ip, None);
-                    emitter.codec_endpoint_active(&sel.ip, actual_codec.as_str());
+                    if !recovering {
+                        emitter.status("CONNECTED", &sel.ip, None);
+                        emitter.codec_endpoint_active(&sel.ip, actual_codec.as_str());
+                    }
                 }
                 Ap2JoinOutcome::NeedPassword { rejected } => {
                     tracing::warn!(
@@ -2445,7 +2443,7 @@ async fn connect_endpoints(
                 }
                 Ap2JoinOutcome::Failed(e) => {
                     tracing::error!("AirPlay2 connect/setup failed for {}: {e}", sel.ip);
-                    emitter.status("FAILED", &sel.ip, Some(&e.to_string()));
+                    if !recovering { emitter.status("FAILED", &sel.ip, Some(&e.to_string())); }
                 }
             }
         }
@@ -2463,6 +2461,10 @@ async fn connect_endpoints(
                     p.stop();
                 }
             }
+        }
+        if recovering && connected_endpoints.len() != endpoints.len() {
+            tracing::warn!("Network recovery: only {}/{} targets ready", connected_endpoints.len(), endpoints.len());
+            return;
         }
         active.endpoints = connected_endpoints;
     }
@@ -2516,6 +2518,12 @@ async fn connect_endpoints(
                     active.pcm_tx = Some(tx);
                     active.capture = Some(cap);
                     active.streamer = Some(streamer);
+                    if recovering {
+                        for ip in &connected_ips {
+                            emitter.status("CONNECTED", ip, None);
+                            emitter.codec_endpoint_active(ip, actual_codec.as_str());
+                        }
+                    }
                     emitter.codec_active(actual_codec.as_str());
                     emitter.session_started(active.id, &connected_ips.join(","), profile, actual_codec.as_str(), actual_sr.hz());
                 }

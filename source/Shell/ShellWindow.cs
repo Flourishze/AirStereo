@@ -25,6 +25,7 @@ internal sealed class ShellWindow : Window
     int activeDialogId;
     bool startupHandled;
     bool pinShowing;
+    bool recoveryNoticeShown;
     readonly HashSet<string> promptedPins = new();
     readonly Dictionary<string, (bool Connected, bool Preempted, bool Failed)> deviceStates = new(StringComparer.OrdinalIgnoreCase);
 
@@ -278,15 +279,15 @@ internal sealed class ShellWindow : Window
         }
     }
 
-    async Task ShowProtocolFailureDialogAsync(string title, string body)
+    async Task ShowProtocolFailureDialogAsync(string title, string body, bool networkRecovery = false)
     {
         if (quitting || activeDialog != null || pinShowing) return;
         try {
-            Open();
+            if (settings == null) Open(); else settings.Activate();
             var dialog = new ContentDialog {
                 Title = title,
                 Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 360 },
-                PrimaryButtonText = WinUiLanguage.T("打开播放设置"),
+                PrimaryButtonText = WinUiLanguage.T(networkRecovery ? "打开诊断与网络" : "打开播放设置"),
                 CloseButtonText = WinUiLanguage.T("知道了"),
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = settings?.RootForDialogs.XamlRoot ?? view.XamlRoot
@@ -294,7 +295,7 @@ internal sealed class ShellWindow : Window
             activeDialog = dialog;
             var res = await UiDialogs.Show(dialog);
             if (res == ContentDialogResult.Primary)
-                OpenSettingsTab("playback");
+                OpenSettingsTab(networkRecovery ? "diagnostics" : "playback");
         } catch (Exception ex) {
             UiPreferences.Record(ex.ToString());
         } finally {
@@ -439,6 +440,14 @@ internal sealed class ShellWindow : Window
         }
 
         bool notifyEnabled = UiPreferences.Read("notifications", true);
+        // A stereo pair can report terminal failure on two different snapshots.
+        // Show one actionable notice and skip the per-device protocol warnings.
+        var exhausted = devices.FirstOrDefault(d => d.Flag("IsFailed") && d.Flag("NetworkRecoveryExhausted"));
+        if (!exhausted.Flag("NetworkRecoveryExhausted")) recoveryNoticeShown = false;
+        else if (!recoveryNoticeShown && activeDialog == null && !pinShowing) {
+            recoveryNoticeShown = true;
+            _ = ShowProtocolFailureDialogAsync(WinUiLanguage.T("自动重连失败"), exhausted.Text("FailureMessage"), networkRecovery: true);
+        }
         var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in devices) {
             string key = d.Text("key");
@@ -452,6 +461,7 @@ internal sealed class ShellWindow : Window
             deviceStates[key] = (isConn, isPre, isFail);
 
             if (isFail && !prev.Failed) {
+                if (d.Flag("NetworkRecoveryExhausted")) continue;
                 int protoMode = (int)client.Snapshot.Number("protocolMode", UiPreferences.Read("protocolMode", 0));
                 string reason = d.Text("FailureMessage").Trim();
                 if (protoMode == 1 || protoMode == 2) {

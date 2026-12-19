@@ -5,10 +5,16 @@ namespace AirStereo2.Services;
 
 public static class BackendFailureFormatter
 {
+	internal const string NetworkRecoveryExhausted = "NETWORK_RECOVERY_EXHAUSTED";
+
 	public static string Format(string? rawReason, LocalizationManager? localization = null)
 	{
 		LocalizationManager localizationManager = localization ?? LocalizationManager.Instance;
 		string text = (string.IsNullOrWhiteSpace(rawReason) ? string.Empty : rawReason.Trim());
+		if (text == NetworkRecoveryExhausted)
+		{
+			return localizationManager.GetString("Device_NetworkRecoveryExhausted", "Couldn't reconnect after 5 attempts. Check that your speakers are on and connected to the same network as your PC, then try again.");
+		}
 		if (string.IsNullOrEmpty(text))
 		{
 			return localizationManager.GetString("Device_ConnectionFailedNoReason", "Connection failed. No detailed reason was provided by the backend.");

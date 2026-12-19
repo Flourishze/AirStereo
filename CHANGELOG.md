@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.1.4 — 2026-12-19（Asia/Shanghai）
+
+### 简体中文
+
+- AirPlay 2 断网后可自动重连原播放组合，最多 5 次，可手动取消。全部尝试失败后提示检查音响和网络。
+- 诊断日志可按有记录的日期导出，也可一次导出全部留存日志。中文报告使用北京时间，英文报告使用 UTC。
+- 诊断报告自动隐藏设备名称、网络地址、凭据和播放内容等隐私信息，保留排障所需的时间、延迟和错误信息，原始日志不变。
+
+### English
+
+- AirPlay 2 can retry the original speaker group up to five times after a network interruption. Retries can be canceled; if all attempts fail, the app prompts you to check your speakers and network.
+- Export diagnostic logs for a date with recorded entries or export all retained logs. Chinese reports use Beijing time; English reports use UTC.
+- Diagnostic reports automatically redact private details such as device names, network addresses, credentials, and playback content. Timestamps, latency, and error details remain available for troubleshooting, and the original logs stay unchanged.
+
 ## 1.1.3 — 2026-12-05（Asia/Shanghai）
 
 ### 简体中文

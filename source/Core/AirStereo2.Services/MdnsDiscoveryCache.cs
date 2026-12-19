@@ -285,7 +285,8 @@ internal sealed class MdnsDiscoveryCache
 			{
 				SRVRecord val = Lookup<SRVRecord>(((object)((ResourceRecord)record).Name).ToString(), (DnsType)33, (DateTimeOffset?)null).FirstOrDefault();
 				int value = ((!((ResourceRecord)(object)val == (ResourceRecord)null)) ? Lookup<ARecord>(((object)val.Target).ToString(), (DnsType)1, (DateTimeOffset?)null).Count() : 0);
-				return $"{((ResourceRecord)record).Name}: {string.Join("; ", record.Strings.Where(IsDiagnosticField))}; srv-present={(ResourceRecord)(object)val != (ResourceRecord)null}; ipv4-count={value}";
+				var fields = record.Strings.Where(IsDiagnosticField).Select(DiagnosticsRedactor.Field);
+				return $"{DiagnosticsRedactor.Field(record.Name.ToString())}: {string.Join("; ", fields)}; srv-present={(ResourceRecord)(object)val != (ResourceRecord)null}; ipv4-count={value}";
 			}).ToArray();
 			return (array.Length == 0) ? "(no receiver TXT records received)" : string.Join(Environment.NewLine, array);
 		}

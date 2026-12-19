@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$IdentityFile = '',
-    [string]$Version = '1.1.3',
+    [string]$Version = '1.1.4',
     [string]$PackageVersion = '',
     [string]$SourceDirectory = '',
     [string]$OutputDirectory = ''
@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) { $IdentityFile = Join-Path $PSScriptRoot 'store-identity.json' }
 if ([string]::IsNullOrWhiteSpace($PackageVersion)) { $PackageVersion = $Version }
-if ([string]::IsNullOrWhiteSpace($SourceDirectory)) { $SourceDirectory = Join-Path $root 'dist\release-1.1.3-pure' }
+if ([string]::IsNullOrWhiteSpace($SourceDirectory)) { $SourceDirectory = Join-Path $root 'dist\release-1.1.4-pure' }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $root 'dist' }
 
 foreach ($vCheck in @($Version, $PackageVersion)) {

@@ -2,13 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AirStereo2.ViewModels;
@@ -22,22 +20,6 @@ public sealed class ReleaseDiagnosticsService
 	private const int MaxUploadLogBytes = 1572864;
 
 	private const int PreservedUploadHeaderBytes = 65536;
-
-	private static readonly Regex Ipv4Pattern = new Regex("(?<![A-Za-z0-9])(?:\\d{1,3}\\.){3}\\d{1,3}(?![A-Za-z0-9])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex VersionPrefixPattern = new Regex("(?i)(?:\\b(?:app(?:lication)?[ _-]?)?version)\\s*[:=#]?\\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex Ipv6Pattern = new Regex("(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Fa-f:])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex BracketedIpv6Pattern = new Regex("\\[[0-9A-Fa-f:%_.-]+\\]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex MacAddressPattern = new Regex("(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex WindowsUserPathPattern = new Regex("(?i)(?<![A-Za-z0-9])([A-Z]:\\\\Users\\\\)[^\\\\\\r\\n]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex SecretLinePattern = new Regex("(?im)\\b(pin|passcode|password|private[_ -]?key|shared[_ -]?secret|access[_ -]?token)\\s*[:=]\\s*\\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-	private static readonly Regex AuthorizationLinePattern = new Regex("(?im)\\bauthorization\\s*[:=]\\s*[^\\r\\n]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
 	private static readonly string AppDataDirectory = AppDataLocation.AppDataDirectory;
 
@@ -302,7 +284,7 @@ public sealed class ReleaseDiagnosticsService
 		StringBuilder stringBuilder = new StringBuilder();
 		stringBuilder.AppendLine(BuildReport(license, sessionSummary));
 		AppendBackendLog(stringBuilder);
-		File.WriteAllText(fullPath, stringBuilder.ToString(), Encoding.UTF8);
+		File.WriteAllText(fullPath, DiagnosticsRedactor.Redact(stringBuilder.ToString()), Encoding.UTF8);
 		return fullPath;
 	}
 
@@ -416,50 +398,7 @@ public sealed class ReleaseDiagnosticsService
 		}
 	}
 
-	public static string RedactForUpload(string value)
-	{
-		if (string.IsNullOrEmpty(value))
-		{
-			return string.Empty;
-		}
-		string redacted = value;
-		foreach (string item in new string[5]
-		{
-			Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-			Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-			AppDataDirectory,
-			LocalAppDataDirectory,
-			AppDomain.CurrentDomain.BaseDirectory
-		}.Where((string path) => !string.IsNullOrWhiteSpace(path)))
-		{
-			redacted = redacted.Replace(item, "<local-path>", StringComparison.OrdinalIgnoreCase);
-		}
-		string userName = Environment.UserName;
-		if (userName.Length >= 3)
-		{
-			redacted = redacted.Replace(userName, "<user>", StringComparison.OrdinalIgnoreCase);
-		}
-		redacted = WindowsUserPathPattern.Replace(redacted, "$1<user>");
-		redacted = AuthorizationLinePattern.Replace(redacted, "authorization=<redacted>");
-		redacted = SecretLinePattern.Replace(redacted, (Match match) => match.Groups[1].Value + "=<redacted>");
-		redacted = MacAddressPattern.Replace(redacted, "<mac-address>");
-		redacted = BracketedIpv6Pattern.Replace(redacted, delegate(Match match)
-		{
-			string value2 = match.Value;
-			return (!IsIpAddress(value2.Substring(1, value2.Length - 1 - 1))) ? match.Value : "[<ip-address>]";
-		});
-		redacted = Ipv6Pattern.Replace(redacted, (Match match) => (!IsIpAddress(match.Value)) ? match.Value : "<ip-address>");
-		redacted = Ipv4Pattern.Replace(redacted, (Match match) => (!IsVersionLiteral(redacted, match) && IsIpAddress(match.Value)) ? "<ip-address>" : match.Value);
-		return redacted;
-	}
-
-	private static bool IsVersionLiteral(string value, Match match)
-	{
-		int num = ((match.Index != 0) ? (value.LastIndexOfAny(new char[2] { '\r', '\n' }, match.Index - 1) + 1) : 0);
-		Regex versionPrefixPattern = VersionPrefixPattern;
-		int num2 = num;
-		return versionPrefixPattern.IsMatch(value.Substring(num2, match.Index - num2));
-	}
+	public static string RedactForUpload(string value) => DiagnosticsRedactor.Redact(value);
 
 	private static string ResolveAppDataDirectory()
 	{
@@ -545,18 +484,6 @@ public sealed class ReleaseDiagnosticsService
 			handler.AppendLiteral(")");
 			stringBuilder3.AppendLine(ref handler);
 		}
-	}
-
-	private static bool IsIpAddress(string value)
-	{
-		string text = value;
-		int num = text.IndexOf('%');
-		if (num >= 0)
-		{
-			text = text.Substring(0, num);
-		}
-		IPAddress address;
-		return IPAddress.TryParse(text, out address);
 	}
 
 	private static string LimitUtf8PreservingHeader(string value, int maxBytes)

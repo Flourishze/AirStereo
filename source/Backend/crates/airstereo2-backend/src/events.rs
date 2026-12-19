@@ -52,8 +52,8 @@ impl EventEmitter {
         self.emit(
             "Engine",
             "BUILD",
-            json!({ "version": "1.1.3.0", "source": "open-rust" }),
-            "1.1.3.0 open-rust mit",
+            json!({ "version": concat!(env!("CARGO_PKG_VERSION"), ".0"), "source": "open-rust" }),
+            concat!(env!("CARGO_PKG_VERSION"), ".0 open-rust mit"),
         );
     }
 

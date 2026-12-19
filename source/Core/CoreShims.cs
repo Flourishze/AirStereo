@@ -511,6 +511,7 @@ namespace AirStereo2.Services
             ["Device_DeviceBusy"] = "设备正忙于处理其他 AirPlay 或配对请求，请稍后重试。",
             ["Device_BackendExited"] = "音频引擎意外退出，AirStereo2 将尝试自动恢复。",
             ["Device_NetworkFeedbackTimeout"] = "连接中断：音响在网络上停止响应，请检查 Wi-Fi 后重试。",
+            ["Device_NetworkRecoveryExhausted"] = "已尝试重连 5 次，仍未连接成功。请检查音响是否已开机，并确认电脑和音响连接到同一网络后再试。",
             ["Device_MacOsAirPlayAccessDenied"] = "Mac 拒绝了 AirPlay 配对。请在 Mac 的「系统设置 → 通用 → 隔空投送与接力 → 隔空播放接收器」中允许同一网络设备访问并检查密码设置。",
             ["Device_PinFailed"] = "PIN 配对失败，请核对设备上显示的配对码后重试。",
             ["Device_PairingFailedDetail"] = "配对失败：{0}",
